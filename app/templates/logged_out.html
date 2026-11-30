@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Abgemeldet · FormGate{% endblock %}
+{% block body %}
+<article class="card narrow">
+  <h1>Abgemeldet</h1>
+  <p>Die FormGate-Sitzung ist beendet. Auf einem gemeinsamen Gerät beende zusätzlich die Sitzung in Pocket ID, sonst meldet der Browser dich still wieder an.</p>
+  <p><a class="button" href="{{ url_for('login') }}">Wieder anmelden</a></p>
+</article>
+{% endblock %}

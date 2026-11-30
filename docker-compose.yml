@@ -1,0 +1,20 @@
+services:
+  formgate:
+    image: ghcr.io/paulg67/formgate:latest
+    build: .
+    container_name: formgate
+    ports:
+      - "8795:8795"
+    environment:
+      - PUID=99
+      - PGID=100
+      - TZ=Europe/Zurich
+      - PORT=8795
+      - TRUST_PROXY=1
+      - ALLOW_LOOPBACK=0
+      - SETUP_TOKEN=
+    volumes:
+      - ./config:/config
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true

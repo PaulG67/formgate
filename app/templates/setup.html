@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Einrichtung · FormGate{% endblock %}
+{% block body %}
+<article class="card narrow">
+  <h1>FormGate einrichten</h1>
+  <p class="lead">FormGate sitzt zwischen Zoraxy und Anwendungen ohne Pocket ID. Zuerst verbindest du Pocket ID. Danach legst du die Anwendungen an.</p>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="{{ url_for('setup') }}" autocomplete="off">
+    <label>Setup-Token
+      <input name="setup_token" required autocomplete="off" spellcheck="false">
+    </label>
+    <p class="help">
+      {% if source == "env" %}
+      Das Token steht in der Unraid-Vorlage unter Setup-Token.
+      {% else %}
+      Das Token steht in der Datei <code>setup-token.txt</code> im Appdata-Ordner. Es steht nicht im Protokoll.
+      {% endif %}
+    </p>
+    <label>Issuer-Adresse
+      <input name="issuer" required placeholder="https://id.example.com" value="{{ request.form.get('issuer', '') }}">
+    </label>
+    <p class="help">Die Adresse von Pocket ID, ohne Pfad dahinter.</p>
+    <label>Client-ID
+      <input name="client_id" required spellcheck="false" value="{{ request.form.get('client_id', '') }}">
+    </label>
+    <label>Client-Geheimnis
+      <input name="client_secret" type="password" required autocomplete="new-password">
+    </label>
+    <label>Adresse dieser Oberfläche
+      <input name="admin_host" required value="{{ request.form.get('admin_host', admin_host) }}">
+    </label>
+    <p class="help">Der Hostname, unter dem du FormGate öffnest. Zum Beispiel <code>formgate.example.com</code>. Ohne https://.</p>
+    <label>Cookie-Domain
+      <input name="cookie_domain" placeholder="leer lassen" value="{{ request.form.get('cookie_domain', '') }}">
+    </label>
+    <p class="help">Leer lassen. Dann hat jede Anwendung eine eigene Sitzung, und Pocket ID fragt nicht jedes Mal neu nach dem Passkey. Eine Domain wie <code>example.com</code> teilt die Sitzung über alle Subdomains, ist aber leichter angreifbar.</p>
+    <label>Sitzung in Stunden
+      <input name="session_hours" inputmode="numeric" value="{{ request.form.get('session_hours', '12') }}">
+    </label>
+    <label>Admin-Gruppen
+      <input name="admin_groups" placeholder="leer lassen" value="{{ request.form.get('admin_groups', '') }}">
+    </label>
+    <p class="help">Kommagetrennte Gruppennamen aus Pocket ID. Leer: die erste angemeldete Person verwaltet FormGate.</p>
+    <button type="submit">Verbindung prüfen und speichern</button>
+  </form>
+</article>
+{% endblock %}

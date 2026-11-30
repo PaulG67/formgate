@@ -1,0 +1,31 @@
+NOTICES = {
+    "saved": "Gespeichert.",
+    "deleted": "Anwendung gelöscht.",
+    "login-ok": "Anmeldung an der Anwendung hat geklappt.",
+    "upstream-ok": "Die Anwendung ist erreichbar.",
+    "revoked": "Sitzung beendet.",
+    "creds": "Zugangsdaten gespeichert.",
+    "csrf": "Das CSRF-Feld wurde auf der Login-Seite nicht gefunden.",
+    "password-page": "Die Anwendung zeigt weiter ein Passwortfeld. Zugangsdaten, Feldnamen oder der Login-Pfad passen nicht.",
+    "network": "Die interne Adresse ist nicht erreichbar.",
+    "blocked": "Die interne Adresse ist nicht erlaubt. Lokalhost und Link-Local sind gesperrt.",
+    "no-creds": "Für dich sind noch keine Zugangsdaten hinterlegt.",
+    "cookie": "Nach der Anmeldung fehlt das Cookie, an dem Erfolg erkannt werden soll.",
+    "login-failed": "Anmeldung an der Anwendung ist fehlgeschlagen.",
+}
+
+AUDIT_LABELS = {
+    "setup.saved": "Einrichtung gespeichert",
+    "settings.saved": "Einstellungen gespeichert",
+    "oidc.login": "Anmeldung",
+    "oidc.denied": "Anmeldung abgelehnt",
+    "session.logout": "Abmeldung",
+    "session.revoked": "Sitzung beendet",
+    "app.created": "Anwendung angelegt",
+    "app.updated": "Anwendung geändert",
+    "app.deleted": "Anwendung gelöscht",
+    "credential.updated": "Zugangsdaten gespeichert",
+    "form.login_ok": "Formular-Anmeldung",
+    "form.login_failed": "Formular-Anmeldung fehlgeschlagen",
+    "access.denied": "Zugriff verweigert",
+}

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Sitzungen · FormGate{% endblock %}
+{% block body %}
+<h1>Sitzungen</h1>
+<p class="lead">Wer gerade bei FormGate angemeldet ist. Beenden gilt sofort, auch auf einem anderen Gerät.</p>
+<div class="table-wrap card">
+  <table>
+    <thead>
+      <tr><th>Person</th><th>Gruppen</th><th>Zuletzt</th><th>Adresse</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.display_name }}<br><span class="muted">{{ row.email }}</span></td>
+        <td>{{ row.groups | join(", ") }}</td>
+        <td>{{ row.last_seen | replace("T", " ") | replace("+00:00", "") }}</td>
+        <td>{{ row.ip }}</td>
+        <td>
+          <form method="post" action="{{ url_for('revoke_session', session_id=row.id) }}">
+            <input type="hidden" name="csrf" value="{{ me.csrf }}">
+            <button class="ghost" type="submit">Beenden</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5">Keine Sitzung.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

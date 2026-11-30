@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Einstellungen · FormGate{% endblock %}
+{% block body %}
+<div class="split">
+  <form class="card" method="post" action="{{ url_for('settings') }}" autocomplete="off">
+    <h1>Einstellungen</h1>
+    <p class="lead">Pocket ID bleibt der Login für Personen. FormGate speichert nur die Passwörter der Anwendungen.</p>
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <input type="hidden" name="csrf" value="{{ me.csrf }}">
+    <label>Issuer-Adresse
+      <input name="issuer" required value="{{ values.issuer }}">
+    </label>
+    <label>Client-ID
+      <input name="client_id" required spellcheck="false" value="{{ values.client_id }}">
+    </label>
+    <label>Client-Geheimnis
+      <input name="client_secret" type="password" autocomplete="new-password" placeholder="leer lassen, um es zu behalten">
+    </label>
+    <label>Adresse dieser Oberfläche
+      <input name="admin_host" required value="{{ values.admin_host }}">
+    </label>
+    <label>Cookie-Domain
+      <input name="cookie_domain" value="{{ values.cookie_domain }}" placeholder="leer lassen">
+    </label>
+    <p class="help">Leer ist sicherer: die Sitzung gilt nur für genau diese Adresse. <code>example.com</code> gilt für jede Subdomain, auch für eine kompromittierte Anwendung.</p>
+    <label>Sitzung in Stunden
+      <input name="session_hours" inputmode="numeric" value="{{ values.session_hours }}">
+    </label>
+    <p class="help">Ohne Nutzung endet die Sitzung nach dieser Zeit. Spätestens nach 7 Tagen ist eine neue Anmeldung nötig.</p>
+    <label>Admin-Gruppen
+      <input name="admin_groups" value="{{ values.admin_groups }}" placeholder="leer = die ersten Admins bleiben">
+    </label>
+    <button type="submit">Speichern</button>
+  </form>
+  <aside>
+    <article class="card">
+      <h2>Callbacks in Pocket ID</h2>
+      <p>Jede Adresse braucht genau diese URL. Sonst kommt die Anmeldung nicht zurück.</p>
+      <ul class="codes">
+        {% for url in callbacks %}<li><code>{{ url }}</code></li>{% endfor %}
+      </ul>
+    </article>
+    <article class="card">
+      <h2>Wenn du gesperrt bist</h2>
+      <p>Den Ordner <code>/config</code> im Appdata löschen setzt FormGate zurück. <code>vault.key</code> und die Datenbank gehören zusammen. Eine Sicherung braucht beide Dateien.</p>
+    </article>
+  </aside>
+</div>
+{% endblock %}

@@ -1,0 +1,474 @@
+import gzip
+import threading
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+import httpx
+from flask import Response, current_app, g, redirect, request, stream_with_context
+
+from app.htmlform import has_password_field, hidden_inputs
+from app.messages import NOTICES
+from app.security import STRIP_REQUEST, STRIP_RESPONSE, client_ip, external_scheme, host_is_safe, safe_next
+from app.store import parse_stamp, utcnow
+
+JAR_TRUST_SECONDS = 300
+MAX_REWRITE = 2_000_000
+_LOCKS = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+class LoginError(Exception):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+def _lock_for(app_id: int, subject: str) -> threading.Lock:
+    key = (app_id, subject)
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCKS[key] = lock
+        return lock
+
+
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
+def _login_path(path: str) -> str:
+    clean = urlsplit(path).path or path or "/"
+    return clean.rstrip("/") or "/"
+
+
+def user_allowed(app_row: dict, user: dict) -> bool:
+    allowed = app_row.get("allowed_groups") or []
+    if not allowed:
+        return True
+    return bool(set(user.get("groups") or []) & set(allowed))
+
+
+def credential_subject(app_row: dict, user: dict) -> str:
+    if app_row.get("credential_mode") == "user":
+        return user["subject"]
+    return ""
+
+
+def _jar_fresh(cookies: list, updated_at: str, success_cookie: str) -> bool:
+    if not cookies or not updated_at:
+        return False
+    try:
+        age = (utcnow() - parse_stamp(updated_at)).total_seconds()
+    except ValueError:
+        return False
+    if age > JAR_TRUST_SECONDS:
+        return False
+    if success_cookie and not any(item.get("name") == success_cookie for item in cookies):
+        return False
+    return True
+
+
+def _dump_cookies(client: httpx.Client) -> list:
+    items = []
+    for cookie in client.cookies.jar:
+        items.append(
+            {
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain,
+                "path": cookie.path or "/",
+                "secure": bool(cookie.secure),
+                "expires": cookie.expires,
+            }
+        )
+    return items
+
+
+def _follow_same_host(client: httpx.Client, response: httpx.Response, hostname: str) -> httpx.Response:
+    current = response
+    for _ in range(5):
+        if current.status_code not in (301, 302, 303, 307, 308):
+            return current
+        location = current.headers.get("location")
+        if not location:
+            return current
+        nxt = urljoin(str(current.url), location)
+        parts = urlsplit(nxt)
+        if (parts.hostname or "").lower() != hostname.lower():
+            return current
+        if parts.scheme not in ("http", "https"):
+            return current
+        current.read()
+        current = client.get(nxt)
+    return current
+
+
+def _still_on_login(response: httpx.Response, login_path: str, body: str) -> bool:
+    if response.status_code in (401, 403):
+        return True
+    wanted = _login_path(login_path)
+    current = _login_path(urlsplit(str(response.url)).path or "/")
+    if current == wanted and (response.status_code >= 400 or has_password_field(body)):
+        return True
+    if response.status_code in (301, 302, 303, 307, 308):
+        location = response.headers.get("location", "")
+        target = _login_path(urlsplit(urljoin(str(response.url), location)).path or "/")
+        if target == wanted:
+            return True
+    return False
+
+
+def _check_upstream(hostname: str):
+    if not host_is_safe(hostname, allow_loopback=bool(current_app.config.get("ALLOW_LOOPBACK"))):
+        raise LoginError("blocked")
+
+
+def form_login(app_row: dict, username: str, password: str) -> list:
+    upstream = app_row["upstream"].rstrip("/")
+    parts = urlsplit(upstream)
+    hostname = parts.hostname or ""
+    _check_upstream(hostname)
+    login_path = app_row.get("login_path") or "/login"
+    if urlsplit(login_path).scheme or urlsplit(login_path).netloc or not login_path.startswith("/"):
+        raise LoginError("login-failed")
+    page_url = upstream + login_path
+    timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
+            page = client.get(page_url)
+            text = page.content[:MAX_REWRITE].decode("utf-8", errors="replace")
+            hidden = hidden_inputs(text)
+            fields = dict(hidden)
+            extra = app_row.get("extra_fields") or {}
+            if isinstance(extra, dict):
+                for key, value in extra.items():
+                    fields[str(key)] = str(value)
+            csrf_field = app_row.get("csrf_field") or ""
+            if csrf_field and csrf_field not in hidden:
+                raise LoginError("csrf")
+            fields[app_row["username_field"]] = username
+            fields[app_row["password_field"]] = password
+            posted = client.post(page_url, data=fields)
+            final = _follow_same_host(client, posted, hostname)
+            body = ""
+            if final.status_code == 200:
+                body = final.content[:MAX_REWRITE].decode("utf-8", errors="replace")
+            cookies = _dump_cookies(client)
+            success_cookie = app_row.get("success_cookie") or ""
+            if success_cookie:
+                if not any(item["name"] == success_cookie for item in cookies):
+                    raise LoginError("cookie")
+            elif _still_on_login(final, login_path, body):
+                raise LoginError("password-page")
+            return cookies
+    except LoginError:
+        raise
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc
+
+
+def ensure_login(app_row: dict, user: dict, *, force: bool = False):
+    store = current_app.extensions["store"]
+    subject = user["subject"]
+    cookies, updated = store.get_jar(app_row["id"], subject)
+    if not force and _jar_fresh(cookies, updated, app_row.get("success_cookie") or ""):
+        return
+    cred = store.credential(app_row["id"], credential_subject(app_row, user))
+    if not cred or not cred.get("username") or not cred.get("password"):
+        raise LoginError("no-creds")
+    with _lock_for(app_row["id"], subject):
+        cookies, updated = store.get_jar(app_row["id"], subject)
+        if not force and _jar_fresh(cookies, updated, app_row.get("success_cookie") or ""):
+            return
+        fresh = form_login(app_row, cred["username"], cred["password"])
+        store.set_jar(app_row["id"], subject, fresh)
+        store.audit("form.login_ok", subject=subject, ip=client_ip(), app_id=app_row["id"])
+
+
+def _target_url(app_row: dict) -> str:
+    path = request.path or "/"
+    if not path.startswith("/") or path.startswith("//"):
+        path = "/"
+    if request.query_string:
+        path += "?" + request.query_string.decode("utf-8", errors="ignore")
+    return app_row["upstream"].rstrip("/") + path
+
+
+def _request_headers(app_row: dict) -> dict:
+    headers = {}
+    for key, value in request.headers.items():
+        if key.lower() in STRIP_REQUEST:
+            continue
+        if "\n" in value or "\r" in value:
+            continue
+        headers[key] = value
+    if app_row.get("forward_host") == "public":
+        headers["Host"] = request.host
+    else:
+        headers["Host"] = urlsplit(app_row["upstream"]).netloc
+    headers["X-Forwarded-Host"] = request.host
+    headers["X-Forwarded-Proto"] = external_scheme()
+    headers["X-Forwarded-For"] = client_ip()
+    headers["X-Real-IP"] = client_ip()
+    return headers
+
+
+def _rewrite_location(value: str, app_row: dict) -> str:
+    if not value or (value.startswith("/") and not value.startswith("//")):
+        return value
+    upstream = urlsplit(app_row["upstream"])
+    target = urlsplit(urljoin(app_row["upstream"].rstrip("/") + "/", value))
+    same_host = (target.hostname or "").lower() == (upstream.hostname or "").lower()
+    same_port = (target.port or _default_port(target.scheme)) == (upstream.port or _default_port(upstream.scheme))
+    if not same_host or not same_port:
+        return value
+    public = urlsplit(f"{external_scheme()}://{request.host}")
+    return urlunsplit(target._replace(scheme=public.scheme, netloc=public.netloc))
+
+
+def _response_headers(response: httpx.Response, app_row: dict, rewritten: bool) -> list:
+    items = []
+    for key, value in response.headers.items():
+        low = key.lower()
+        if low in STRIP_RESPONSE:
+            continue
+        if rewritten and low in ("content-length", "content-encoding", "etag", "content-md5"):
+            continue
+        if "\n" in value or "\r" in value:
+            continue
+        if low == "location":
+            value = _rewrite_location(value, app_row)
+        items.append((key, value))
+    return items
+
+
+def _rewrite_body(raw: bytes, response: httpx.Response, app_row: dict) -> tuple[bytes, bool]:
+    ctype = response.headers.get("content-type", "").lower()
+    if "text/html" not in ctype and "text/css" not in ctype:
+        return raw, False
+    encoding = response.headers.get("content-encoding", "").lower()
+    data = raw
+    if encoding == "gzip":
+        try:
+            data = gzip.decompress(raw)
+        except OSError:
+            return raw, False
+    elif encoding and encoding != "identity":
+        return raw, False
+    upstream = app_row["upstream"].rstrip("/")
+    netloc = urlsplit(upstream).netloc
+    public = f"{external_scheme()}://{request.host}"
+    text = data.decode("utf-8", errors="replace")
+    original = text
+    for origin in (f"https://{netloc}", f"http://{netloc}", upstream):
+        if origin and origin != public:
+            text = text.replace(origin, public)
+    marker = f"//{netloc}"
+    public_marker = f"//{request.host}"
+    if marker and marker != public_marker:
+        text = text.replace(marker, public_marker)
+    if text == original and data == raw:
+        return raw, False
+    return text.encode("utf-8"), True
+
+
+def _is_login_wall(response: httpx.Response, app_row: dict) -> bool:
+    if app_row.get("mode") != "form":
+        return False
+    if response.status_code == 401:
+        return True
+    if response.status_code not in (301, 302, 303, 307, 308):
+        return False
+    location = response.headers.get("location", "")
+    target = _login_path(urlsplit(urljoin(str(response.url), location)).path or "/")
+    return target == _login_path(app_row.get("login_path") or "/login")
+
+
+def _body():
+    if request.method in ("GET", "HEAD"):
+        return None
+
+    def generate():
+        while True:
+            chunk = request.stream.read(65536)
+            if not chunk:
+                break
+            yield chunk
+
+    return generate()
+
+
+def _close(response, client):
+    try:
+        response.close()
+    finally:
+        client.close()
+
+
+def _cookie_header(items: list, hostname: str) -> str:
+    host = (hostname or "").lower()
+    pairs = []
+    for item in items or []:
+        domain = str(item.get("domain") or host).lstrip(".").lower()
+        if domain and domain != host and not host.endswith("." + domain):
+            continue
+        name = str(item.get("name") or "")
+        value = str(item.get("value") or "")
+        if not name or any(ch in name + value for ch in "\r\n;"):
+            continue
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def _absorb(existing: list, client: httpx.Client, hostname: str) -> list:
+    merged = {(item.get("name"), item.get("path") or "/"): dict(item) for item in existing or []}
+    for cookie in client.cookies.jar:
+        merged[(cookie.name, cookie.path or "/")] = {
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": cookie.domain or hostname,
+            "path": cookie.path or "/",
+            "secure": bool(cookie.secure),
+            "expires": cookie.expires,
+        }
+    return list(merged.values())
+
+
+def _send(app_row: dict, user: dict):
+    upstream = urlsplit(app_row["upstream"])
+    _check_upstream(upstream.hostname or "")
+    store = current_app.extensions["store"]
+    cookies, _updated = store.get_jar(app_row["id"], user["subject"])
+    timeout = httpx.Timeout(5.0, read=600.0, write=120.0, pool=5.0)
+    client = httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True)))
+    headers = _request_headers(app_row)
+    cookie_header = _cookie_header(cookies, upstream.hostname or "")
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    try:
+        outgoing = client.build_request(
+            request.method,
+            _target_url(app_row),
+            headers=headers,
+            content=_body(),
+        )
+        upstream_response = client.send(outgoing, stream=True)
+    except Exception:
+        client.close()
+        raise
+    return client, upstream_response, cookies
+
+
+def _finish(app_row: dict, user: dict, client, upstream_response, previous: list, *, save_jar: bool):
+    if save_jar:
+        hostname = urlsplit(app_row["upstream"]).hostname or ""
+        current_app.extensions["store"].set_jar(
+            app_row["id"], user["subject"], _absorb(previous, client, hostname)
+        )
+    status = upstream_response.status_code
+    if status in (204, 304) or request.method == "HEAD":
+        headers = _response_headers(upstream_response, app_row, False)
+        _close(upstream_response, client)
+        g.proxied = True
+        return Response(b"", status=status, headers=headers)
+    ctype = upstream_response.headers.get("content-type", "").lower()
+    rewriteable = "text/html" in ctype or "text/css" in ctype
+    length = upstream_response.headers.get("content-length")
+    too_big = length is not None and length.isdigit() and int(length) > MAX_REWRITE
+    if rewriteable and not too_big:
+        raw = upstream_response.read()
+        if len(raw) <= MAX_REWRITE:
+            body, rewritten = _rewrite_body(raw, upstream_response, app_row)
+            headers = _response_headers(upstream_response, app_row, rewritten)
+            _close(upstream_response, client)
+            g.proxied = True
+            return Response(body, status=status, headers=headers)
+    headers = _response_headers(upstream_response, app_row, False)
+
+    def generate():
+        try:
+            for chunk in upstream_response.iter_bytes():
+                yield chunk
+        finally:
+            _close(upstream_response, client)
+
+    g.proxied = True
+    return Response(stream_with_context(generate()), status=status, headers=headers)
+
+
+def forward(app_row: dict, user: dict, *, retried: bool = False):
+    try:
+        client, upstream_response, previous = _send(app_row, user)
+    except LoginError as exc:
+        return _failure(app_row, user, exc.code)
+    except httpx.HTTPError:
+        if app_row.get("mode") == "form":
+            return _failure(app_row, user, "network")
+        return _page("Nicht erreichbar", NOTICES["network"], 502)
+    if _is_login_wall(upstream_response, app_row) and not retried:
+        _close(upstream_response, client)
+        try:
+            ensure_login(app_row, user, force=True)
+        except LoginError as exc:
+            return _failure(app_row, user, exc.code)
+        if request.method not in ("GET", "HEAD"):
+            return _page(
+                "Anmeldung erneuert",
+                "Die Sitzung der Anwendung war abgelaufen und wurde neu aufgebaut. Bitte sende das Formular noch einmal.",
+                409,
+            )
+        return forward(app_row, user, retried=True)
+    try:
+        return _finish(app_row, user, client, upstream_response, previous, save_jar=True)
+    except Exception:
+        _close(upstream_response, client)
+        raise
+
+
+def _failure(app_row: dict, user: dict, code: str):
+    current_app.extensions["store"].audit(
+        "form.login_failed",
+        subject=user.get("subject", ""),
+        ip=client_ip(),
+        app_id=app_row["id"],
+        detail=code,
+    )
+    return _page("Anmeldung fehlgeschlagen", NOTICES.get(code, NOTICES["login-failed"]), 502)
+
+
+def _page(title: str, text: str, status: int):
+    from flask import render_template
+
+    body = render_template("simple.html", title=title, text=text)
+    return Response(body, status=status, content_type="text/html; charset=utf-8")
+
+
+def handle_proxy(app_row: dict):
+    user = g.user
+    store = current_app.extensions["store"]
+    if not user:
+        nxt = request.path or "/"
+        if request.query_string:
+            nxt += "?" + request.query_string.decode("utf-8", errors="ignore")
+        from urllib.parse import quote
+
+        return redirect("/_formgate/login?next=" + quote(safe_next(nxt), safe="/:?&="))
+    if not user_allowed(app_row, user):
+        store.audit("access.denied", subject=user["subject"], ip=client_ip(), app_id=app_row["id"])
+        return _page("Kein Zugriff", "Deine Gruppen in Pocket ID dürfen diese Anwendung nicht öffnen.", 403)
+    if app_row.get("mode") == "form":
+        try:
+            ensure_login(app_row, user)
+        except LoginError as exc:
+            return _failure(app_row, user, exc.code)
+    return forward(app_row, user)
+
+
+def probe_upstream(app_row: dict) -> None:
+    parts = urlsplit(app_row["upstream"])
+    _check_upstream(parts.hostname or "")
+    timeout = httpx.Timeout(5.0, read=15.0, write=10.0, pool=5.0)
+    try:
+        httpx.get(app_row["upstream"].rstrip("/") + "/", timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True)))
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc

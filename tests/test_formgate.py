@@ -1,0 +1,328 @@
+import json
+import threading
+import time
+from base64 import urlsafe_b64encode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
+
+from app.crypto import decrypt, encrypt
+from app.factory import create_app
+from app.htmlform import hidden_inputs
+from app.oidc import OidcError, decode_id_token
+from app.proxy import _rewrite_location
+from app.security import SESSION_COOKIE, host_is_safe, safe_next
+
+
+PASSWORD = "s3cret-vault-pass-9f3a7c"
+SECRET = "client-secret-value-77"
+
+
+def test_safe_next_blocks_open_redirects():
+    assert safe_next("/files") == "/files"
+    assert safe_next("https://evil.test/phish") == "/"
+    assert safe_next("//evil.test") == "/"
+    assert safe_next("/\\evil.test") == "/"
+    assert safe_next("/ok\r\nSet-Cookie") == "/"
+    assert safe_next("") == "/"
+
+
+def test_loopback_and_metadata_are_blocked():
+    assert host_is_safe("127.0.0.1", allow_loopback=False) is False
+    assert host_is_safe("127.0.0.1", allow_loopback=True) is True
+    assert host_is_safe("169.254.169.254", allow_loopback=True) is False
+    assert host_is_safe("metadata.google.internal", allow_loopback=True) is False
+
+
+def test_ciphertext_is_bound_to_its_purpose():
+    key = b"k" * 32
+    blob = encrypt(key, PASSWORD.encode(), b"formgate-password")
+    assert decrypt(key, blob, b"formgate-password") == PASSWORD.encode()
+    with pytest.raises(Exception):
+        decrypt(key, blob, b"formgate-username")
+
+
+def test_hidden_inputs_and_rejects_none_algorithm():
+    fields = hidden_inputs('<form><input type="hidden" name="_token" value="abc"><input type="password"></form>')
+    assert fields["_token"] == "abc"
+    header = urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').rstrip(b"=")
+    body = urlsafe_b64encode(b'{"sub":"u"}').rstrip(b"=")
+    with pytest.raises(OidcError):
+        decode_id_token(header.decode() + "." + body.decode() + ".", {"keys": []}, issuer="https://id.example", audience="client", nonce="n")
+
+
+def test_id_token_must_match_issuer_audience_and_nonce():
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(RSAAlgorithm.to_jwk(private.public_key()))
+    jwk.update({"kid": "k", "alg": "RS256", "use": "sig"})
+    now = int(time.time())
+    token = jwt.encode(
+        {"iss": "https://id.example", "aud": "client", "sub": "user-1", "nonce": "n", "exp": now + 300, "iat": now},
+        private,
+        algorithm="RS256",
+        headers={"kid": "k"},
+    )
+    claims = decode_id_token(token, {"keys": [jwk]}, issuer="https://id.example", audience="client", nonce="n")
+    assert claims["sub"] == "user-1"
+    with pytest.raises(OidcError):
+        decode_id_token(token, {"keys": [jwk]}, issuer="https://other.example", audience="client", nonce="n")
+    with pytest.raises(OidcError):
+        decode_id_token(token, {"keys": [jwk]}, issuer="https://id.example", audience="client", nonce="other")
+
+
+def test_setup_rejects_a_wrong_token(tmp_path):
+    app = create_app(tmp_path, allow_loopback=True, allow_insecure_oidc=True, testing=True)
+    client = app.test_client()
+    response = client.post("/setup", data={"setup_token": "nope", "issuer": "http://127.0.0.1", "client_id": "c", "client_secret": "s", "admin_host": "localhost"})
+    assert response.status_code == 401
+    assert b"Traceback" not in response.data
+    assert b"nope" not in response.data
+
+
+def test_login_and_proxy_keep_secrets_server_side(tmp_path):
+    upstream = _upstream()
+    app = create_app(tmp_path, allow_loopback=True, trust_proxy=False, testing=True)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_client_secret(SECRET)
+    data.set_setting("admin_host", "admin.test")
+    data.set_admin_subjects(["user-1"])
+    app_id = data.save_app(
+        {
+            "name": "Dateien",
+            "public_host": "files.test",
+            "upstream": f"http://127.0.0.1:{upstream.server_port}",
+            "mode": "form",
+            "enabled": True,
+            "allowed_groups": [],
+            "login_path": "/login",
+            "username_field": "user",
+            "password_field": "pw",
+            "csrf_field": "_token",
+            "extra_fields": {},
+            "success_cookie": "",
+            "forward_host": "upstream",
+            "tls_verify": True,
+            "credential_mode": "shared",
+        }
+    )
+    data.set_credential(app_id, "", "ada", PASSWORD)
+    session = data.create_session(
+        subject="user-1",
+        username="ada",
+        email="ada@example.com",
+        display_name="Ada",
+        groups=["familie"],
+        ip="127.0.0.1",
+        user_agent="test",
+    )
+    client = app.test_client()
+    client.set_cookie(SESSION_COOKIE, session["id"], domain="files.test")
+    response = client.get("/docs", base_url="http://files.test")
+    assert response.status_code == 200
+    assert b"GEHEIM" in response.data
+    assert b"Content-Security-Policy" not in response.headers
+    assert response.headers.get("Set-Cookie") is None
+    assert all(SESSION_COOKIE not in item for item in upstream.cookies)
+    assert any("sid=ok" in item for item in upstream.cookies)
+    raw = (tmp_path / "formgate.db").read_bytes()
+    assert PASSWORD.encode() not in raw
+    assert SECRET.encode() not in raw
+    blocked = client.get("/docs", base_url="http://evil.test")
+    assert blocked.status_code == 404
+    with app.test_request_context("/", base_url="http://files.test"):
+        rewritten = _rewrite_location(f"http://127.0.0.1:{upstream.server_port}/docs", data.app_by_id(app_id))
+    assert rewritten == "http://files.test/docs"
+    upstream.shutdown()
+
+
+def test_admin_post_without_csrf_is_rejected(tmp_path):
+    app = create_app(tmp_path, testing=True, trust_proxy=False)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_client_secret(SECRET)
+    data.set_setting("admin_host", "admin.test")
+    data.set_admin_subjects(["user-1"])
+    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+    client = app.test_client()
+    client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+    response = client.post("/settings", data={"issuer": "https://id.example"}, base_url="http://admin.test")
+    assert response.status_code == 400
+
+
+def test_pocket_id_login_creates_an_admin_session(tmp_path):
+    oidc = _oidc()
+    issuer = f"http://127.0.0.1:{oidc.server_port}"
+    app = create_app(tmp_path, allow_loopback=True, allow_insecure_oidc=True, trust_proxy=False, testing=True)
+    token = (tmp_path / "setup-token.txt").read_text(encoding="utf-8").strip()
+    client = app.test_client()
+    saved = client.post(
+        "/setup",
+        data={
+            "setup_token": token,
+            "issuer": issuer,
+            "client_id": "formgate",
+            "client_secret": SECRET,
+            "admin_host": "localhost",
+            "session_hours": "12",
+        },
+        follow_redirects=False,
+    )
+    assert saved.status_code == 302
+    started = client.get("/_formgate/login?next=/", follow_redirects=False)
+    assert started.status_code == 302
+    jumped = httpx.get(started.headers["Location"], follow_redirects=False, timeout=5)
+    location = urlsplit(jumped.headers["location"])
+    finished = client.get(location.path + "?" + location.query, follow_redirects=False)
+    assert finished.status_code == 302
+    assert finished.headers["Location"].endswith("/")
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "Anwendungen".encode() in page.data
+    assert b"Ada" in page.data
+    assert SECRET.encode() not in (tmp_path / "formgate.db").read_bytes()
+    assert not (tmp_path / "setup-token.txt").exists()
+    oidc.shutdown()
+
+
+class _Upstream(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.hits += 1
+        self.server.cookies.append(self.headers.get("Cookie", ""))
+        if self.path.startswith("/login"):
+            body = b'<form><input type="hidden" name="_token" value="abc"><input type="password" name="pw"></form>'
+            self._send(200, body)
+            return
+        if "sid=ok" in self.headers.get("Cookie", ""):
+            self._send(200, b"GEHEIM")
+            return
+        self.send_response(302)
+        self.send_header("Location", "/login")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8")
+        self.server.posted = raw
+        if "user=ada" in raw and f"pw={PASSWORD}" in raw and "_token=abc" in raw:
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header("Set-Cookie", "sid=ok; Path=/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._send(200, b'<input type="password" name="pw">')
+
+    def _send(self, status, body):
+        data = body if isinstance(body, bytes) else body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+class _Oidc(BaseHTTPRequestHandler):
+    def do_GET(self):
+        parts = urlsplit(self.path)
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        if parts.path == "/.well-known/openid-configuration":
+            self._json(
+                {
+                    "issuer": base,
+                    "authorization_endpoint": base + "/authorize",
+                    "token_endpoint": base + "/token",
+                    "jwks_uri": base + "/jwks",
+                    "userinfo_endpoint": base + "/userinfo",
+                    "end_session_endpoint": base + "/end",
+                }
+            )
+            return
+        if parts.path == "/authorize":
+            query = parse_qs(parts.query)
+            self.server.nonce = query["nonce"][0]
+            state = query["state"][0]
+            redirect = query["redirect_uri"][0]
+            join = "&" if "?" in redirect else "?"
+            self.send_response(302)
+            self.send_header("Location", f"{redirect}{join}code=good&state={state}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parts.path == "/jwks":
+            self._json({"keys": [self.server.jwk]})
+            return
+        if parts.path == "/userinfo":
+            self._json({"sub": "user-1", "name": "Ada", "email": "ada@example.com", "preferred_username": "ada", "groups": ["familie"]})
+            return
+        self.send_error(404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        form = parse_qs(self.rfile.read(length).decode("utf-8"))
+        if form.get("code", [""])[0] != "good" or form.get("client_secret", [""])[0] != SECRET:
+            self.send_error(400)
+            return
+        now = int(time.time())
+        token = jwt.encode(
+            {
+                "iss": f"http://127.0.0.1:{self.server.server_port}",
+                "aud": "formgate",
+                "sub": "user-1",
+                "nonce": self.server.nonce,
+                "exp": now + 300,
+                "iat": now,
+                "name": "Ada",
+            },
+            self.server.private,
+            algorithm="RS256",
+            headers={"kid": "k"},
+        )
+        self._json({"access_token": "atk", "id_token": token, "token_type": "Bearer"})
+
+    def _json(self, payload):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def _serve(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.hits = 0
+    server.cookies = []
+    server.posted = ""
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def _upstream():
+    return _serve(_Upstream)
+
+
+def _oidc():
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server = _serve(_Oidc)
+    jwk = json.loads(RSAAlgorithm.to_jwk(private.public_key()))
+    jwk.update({"kid": "k", "alg": "RS256", "use": "sig"})
+    server.private = private
+    server.jwk = jwk
+    server.nonce = ""
+    return server

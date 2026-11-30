@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Container version="2">
+  <Name>formgate</Name>
+  <Repository>ghcr.io/paulg67/formgate:latest</Repository>
+  <Registry>https://github.com/users/PaulG67/packages/container/package/formgate</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/PaulG67/formgate/issues</Support>
+  <Project>https://github.com/PaulG67/formgate</Project>
+  <Overview>Pocket-ID-Tor fuer Anwendungen hinter Zoraxy. Anwendungen ohne eigenes Login werden nur nach der Anmeldung bei Pocket ID durchgelassen. Anwendungen mit Benutzer und Passwort bekommen die Zugangsdaten aus einem verschluesselten Tresor und werden per Formular angemeldet.&#13;
+&#13;
+Der Container-Port nicht am Router freigeben. Nach aussen zeigt nur Zoraxy, mit HTTPS. Authentication Provider in Zoraxy bleibt auf None, Overwrite Host Header bleibt aus.&#13;
+&#13;
+SETUP: bash &lt;(curl -fsSL https://raw.githubusercontent.com/PaulG67/formgate/main/unraid/install-template.sh)&#13;
+Danach Docker - Container hinzufuegen - Template formgate.&#13;
+Updates: Docker - formgate - Force Update. Neue Felder nur mit Edit - Apply.</Overview>
+  <Category>Network:Management Tools:Utilities</Category>
+  <WebUI>http://[IP]:[PORT:8795]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/PaulG67/formgate/main/unraid/my-formgate.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/PaulG67/formgate/main/icon.png</Icon>
+  <ExtraParams>--restart=unless-stopped --security-opt no-new-privileges</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled></DateInstalled>
+  <DonateText></DonateText>
+  <DonateLink></DonateLink>
+  <Requires>Pocket ID und Zoraxy. Die Zielanwendungen bleiben im internen Netz und werden nicht selbst veroeffentlicht.</Requires>
+  <Config Name="WebUI Port" Target="8795" Default="8795" Mode="tcp" Description="Oberflaeche und Proxy. Container-Port bleibt 8795, hier nur der Host-Port. Nicht am Router freigeben." Type="Port" Display="always" Required="true" Mask="false">8795</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/formgate" Mode="rw" Description="Datenbank und Tresor-Schluessel. Beide Dateien zusammen sichern." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/formgate</Config>
+  <Config Name="Setup-Token" Target="SETUP_TOKEN" Default="" Mode="" Description="Optional. Sonst legt FormGate beim ersten Start ein Token in setup-token.txt im Appdata ab." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Proxy vertrauen" Target="TRUST_PROXY" Default="1" Mode="" Description="1, wenn Zoraxy davor steht. 0 nur fuer einen direkten Test ohne Proxy." Type="Variable" Display="advanced" Required="false" Mask="false">1</Config>
+  <Config Name="Lokalhost erlauben" Target="ALLOW_LOOPBACK" Default="0" Mode="" Description="0 lassen. 1 nur, wenn eine Anwendung wirklich ueber 127.0.0.1 erreicht werden muss." Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User-ID (Unraid nobody = 99)" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group-ID (Unraid users = 100)" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="TZ" Target="TZ" Default="Europe/Zurich" Mode="" Description="Zeitzone" Type="Variable" Display="advanced" Required="false" Mask="false">Europe/Zurich</Config>
+  <Config Name="PORT" Target="PORT" Default="8795" Mode="" Description="Interner Port, unveraendert lassen" Type="Variable" Display="advanced" Required="false" Mask="false">8795</Config>
+</Container>

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Anwendungen · FormGate{% endblock %}
+{% block body %}
+<div class="page-head">
+  <div>
+    <h1>Anwendungen</h1>
+    <p class="lead">Geschützt durch Pocket ID. Formular-Anwendungen bekommen Benutzer und Passwort aus dem Tresor.</p>
+  </div>
+  {% if is_admin %}
+  <a class="button" href="{{ url_for('new_app') }}">Anwendung anlegen</a>
+  {% endif %}
+</div>
+{% if not apps %}
+<article class="card">
+  <h2>Noch keine Anwendung</h2>
+  <p>Lege die erste an. In Zoraxy zeigt der Hostname auf FormGate, der Authentication Provider bleibt auf None, und Overwrite Host Header bleibt aus.</p>
+</article>
+{% else %}
+<div class="cards">
+  {% for app in apps %}
+  <article class="card app-card">
+    <header>
+      <h2>{{ app.name }}</h2>
+      <p class="host">{{ app.public_host }}</p>
+    </header>
+    <p class="tags">
+      <span class="tag">{{ "Formular-Login" if app.mode == "form" else "Nur Schutz" }}</span>
+      {% if not app.enabled %}<span class="tag warn">Aus</span>{% endif %}
+      {% if app.mode == "form" %}
+      <span class="tag {% if app.credential_ready %}ok{% else %}warn{% endif %}">{{ "Zugangsdaten da" if app.credential_ready else "Zugangsdaten fehlen" }}</span>
+      {% endif %}
+    </p>
+    <p class="actions">
+      {% if app.can_open %}
+      <a href="{{ scheme }}://{{ app.public_host }}/">Öffnen</a>
+      {% endif %}
+      {% if is_admin %}
+      <a href="{{ url_for('edit_app', app_id=app.id) }}">Bearbeiten</a>
+      {% elif app.mode == "form" and app.credential_mode == "user" %}
+      <a href="{{ url_for('credentials', app_id=app.id) }}">Zugangsdaten</a>
+      {% endif %}
+    </p>
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

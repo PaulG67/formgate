@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Protokoll · FormGate{% endblock %}
+{% block body %}
+<h1>Protokoll</h1>
+<p class="lead">Die letzten Ereignisse. Passwörter und Tokens stehen hier nicht.</p>
+<div class="table-wrap card">
+  <table>
+    <thead>
+      <tr><th>Zeit</th><th>Ereignis</th><th>Person</th><th>Anwendung</th><th>Hinweis</th></tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.at | replace("T", " ") | replace("+00:00", " UTC") }}</td>
+        <td>{{ row.label }}</td>
+        <td>{{ row.subject }}</td>
+        <td>{{ row.app_name or "" }}</td>
+        <td>{{ row.detail }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5">Noch nichts passiert.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

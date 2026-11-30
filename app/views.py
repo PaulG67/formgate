@@ -1,0 +1,666 @@
+import hmac
+import secrets
+import time
+from urllib.parse import quote, urlencode, urlsplit
+
+from flask import abort, current_app, g, redirect, render_template, request, url_for
+
+from app.forms import clean_app, cookie_domain, groups_from_text, session_hours
+from app.messages import AUDIT_LABELS, NOTICES
+from app.oidc import (
+    OidcError,
+    authorization_url,
+    decode_id_token,
+    discover,
+    display_name,
+    exchange_code,
+    fetch_jwks,
+    fetch_userinfo,
+    groups_from,
+    new_pkce,
+)
+from app.proxy import LoginError, credential_subject, ensure_login, probe_upstream, user_allowed
+from app.security import SESSION_COOKIE, TXN_COOKIE, client_ip, cookie_secure, external_scheme, normalize_host, safe_next, valid_public_host
+from app.store import token_matches
+
+
+def register(app):
+    app.add_url_rule("/health", "health", health)
+    app.add_url_rule("/setup", "setup", setup, methods=["GET", "POST"])
+    app.add_url_rule("/", "home", home)
+    app.add_url_rule("/apps/new", "new_app", new_app, methods=["GET", "POST"])
+    app.add_url_rule("/apps/<int:app_id>", "edit_app", edit_app, methods=["GET", "POST"])
+    app.add_url_rule("/apps/<int:app_id>/test", "test_app", test_app, methods=["POST"])
+    app.add_url_rule("/apps/<int:app_id>/delete", "delete_app", delete_app, methods=["GET", "POST"])
+    app.add_url_rule("/apps/<int:app_id>/credentials", "credentials", credentials, methods=["GET", "POST"])
+    app.add_url_rule("/settings", "settings", settings, methods=["GET", "POST"])
+    app.add_url_rule("/audit", "audit", audit)
+    app.add_url_rule("/sessions", "sessions", sessions)
+    app.add_url_rule("/sessions/<session_id>/revoke", "revoke_session", revoke_session, methods=["POST"])
+    app.add_url_rule("/_formgate/login", "login", login)
+    app.add_url_rule("/_formgate/callback", "callback", callback)
+    app.add_url_rule("/_formgate/logout", "logout", logout, methods=["POST"])
+
+    @app.errorhandler(403)
+    def forbidden(error):
+        text = error.description or "Du darfst diese Seite nicht öffnen."
+        if text == "Forbidden":
+            text = "Du darfst diese Seite nicht öffnen."
+        return render_template("simple.html", title="Kein Zugriff", text=text), 403
+
+    @app.context_processor
+    def notices():
+        code = request.args.get("m", "")
+        return {"notice": NOTICES.get(code, ""), "audit_labels": AUDIT_LABELS}
+
+
+def store():
+    return current_app.extensions["store"]
+
+
+def is_admin(user, data) -> bool:
+    if user["subject"] in data.admin_subjects():
+        return True
+    return bool(set(user.get("groups") or []) & set(data.admin_groups()))
+
+
+def health():
+    return {"status": "ok"}
+
+
+def setup():
+    data = store()
+    if data.oidc_ready():
+        abort(404)
+    if request.method == "GET":
+        return render_template(
+            "setup.html",
+            source=data.get_setting("setup_source"),
+            admin_host=request.host,
+            error="",
+        )
+    if not _paced("setup", 8, 600):
+        return _too_many()
+    if not token_matches(request.form.get("setup_token", "").strip(), data.get_setting("setup_hash")):
+        return render_template(
+            "setup.html",
+            source=data.get_setting("setup_source"),
+            admin_host=request.form.get("admin_host") or request.host,
+            error="Das Setup-Token ist falsch.",
+        ), 401
+    try:
+        saved = _save_oidc(data, require_secret=True)
+    except (OidcError, ValueError) as exc:
+        return render_template(
+            "setup.html",
+            source=data.get_setting("setup_source"),
+            admin_host=request.form.get("admin_host") or request.host,
+            error=str(exc),
+        ), 400
+    data.audit("setup.saved", ip=client_ip())
+    _remove_setup_file()
+    if normalize_host(request.host) == normalize_host(saved["admin_host"]):
+        return redirect("/_formgate/login?next=/")
+    return render_template("setup_done.html", admin_host=saved["admin_host"], scheme=external_scheme())
+
+
+def home():
+    data = store()
+    if not data.oidc_ready():
+        return redirect("/setup")
+    denied = _need_user()
+    if denied:
+        return denied
+    apps = []
+    for item in data.list_apps():
+        if not is_admin(g.user, data) and (not item["enabled"] or not user_allowed(item, g.user)):
+            continue
+        if is_admin(g.user, data) or user_allowed(item, g.user):
+            item = dict(item)
+            subject = credential_subject(item, g.user)
+            item["credential_ready"] = data.has_credential(item["id"], subject) if item["mode"] == "form" else False
+            item["can_open"] = item["enabled"] and user_allowed(item, g.user)
+            apps.append(item)
+    return render_template("dashboard.html", apps=apps, scheme=external_scheme())
+
+
+def new_app():
+    denied = _need_admin()
+    if denied:
+        return denied
+    if request.method == "GET":
+        return render_template("app_form.html", app=None, error="", callbacks=_callbacks())
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("admin", 30, 600):
+        return _too_many()
+    try:
+        fields = clean_app(request.form, store())
+        app_id = store().save_app(fields)
+        _save_shared_secret(app_id, fields, creating=True)
+    except ValueError as exc:
+        return render_template("app_form.html", app=_draft(), error=str(exc), callbacks=_callbacks()), 400
+    store().audit("app.created", subject=g.user["subject"], ip=client_ip(), app_id=app_id, detail=fields["public_host"])
+    return redirect(url_for("edit_app", app_id=app_id, m="saved"))
+
+
+def edit_app(app_id: int):
+    denied = _need_admin()
+    if denied:
+        return denied
+    item = _own_app(app_id)
+    if request.method == "GET":
+        username = ""
+        if item["mode"] == "form" and item["credential_mode"] == "shared":
+            cred = store().credential(app_id, "")
+            username = cred["username"] if cred else ""
+        return render_template(
+            "app_form.html",
+            app=item,
+            username=username,
+            error="",
+            callbacks=_callbacks(),
+        )
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("admin", 30, 600):
+        return _too_many()
+    try:
+        fields = clean_app(request.form, store(), app_id)
+        store().save_app(fields, app_id)
+        _save_shared_secret(app_id, fields, creating=False)
+    except ValueError as exc:
+        draft = _draft()
+        draft["id"] = app_id
+        return render_template("app_form.html", app=draft, error=str(exc), callbacks=_callbacks()), 400
+    store().audit("app.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
+    return redirect(url_for("edit_app", app_id=app_id, m="saved"))
+
+
+def test_app(app_id: int):
+    denied = _need_admin()
+    if denied:
+        return denied
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("test", 10, 600):
+        return _too_many()
+    item = _own_app(app_id)
+    try:
+        if item["mode"] == "gate":
+            probe_upstream(item)
+            code = "upstream-ok"
+        else:
+            ensure_login(item, g.user, force=True)
+            code = "login-ok"
+    except LoginError as exc:
+        store().audit("form.login_failed", subject=g.user["subject"], ip=client_ip(), app_id=app_id, detail=exc.code)
+        code = exc.code if exc.code in NOTICES else "login-failed"
+    return redirect(url_for("edit_app", app_id=app_id, m=code))
+
+
+def delete_app(app_id: int):
+    denied = _need_admin()
+    if denied:
+        return denied
+    item = _own_app(app_id)
+    if request.method == "GET":
+        return render_template("delete.html", app=item, error="")
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if request.form.get("confirm_name", "").strip() != item["name"]:
+        return render_template("delete.html", app=item, error="Der Name stimmt nicht überein."), 400
+    store().delete_app(app_id)
+    store().audit("app.deleted", subject=g.user["subject"], ip=client_ip(), detail=item["public_host"])
+    return redirect(url_for("home", m="deleted"))
+
+
+def credentials(app_id: int):
+    denied = _need_user()
+    if denied:
+        return denied
+    item = _own_app(app_id)
+    if item["credential_mode"] != "user" or item["mode"] != "form" or not user_allowed(item, g.user):
+        abort(404)
+    cred = store().credential(app_id, g.user["subject"])
+    if request.method == "GET":
+        return render_template("credentials.html", app=item, username=cred["username"] if cred else "", error="")
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("creds", 20, 600):
+        return _too_many()
+    try:
+        _write_user_secret(app_id, cred)
+    except ValueError as exc:
+        return render_template(
+            "credentials.html",
+            app=item,
+            username=request.form.get("username", ""),
+            error=str(exc),
+        ), 400
+    store().audit("credential.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
+    return redirect(url_for("credentials", app_id=app_id, m="creds"))
+
+
+def settings():
+    denied = _need_admin()
+    if denied:
+        return denied
+    data = store()
+    if request.method == "GET":
+        return render_template("settings.html", error="", callbacks=_callbacks(), values=_settings_values(data))
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("admin", 20, 600):
+        return _too_many()
+    try:
+        _save_oidc(data, require_secret=not bool(data.client_secret()))
+    except (OidcError, ValueError) as exc:
+        values = _settings_values(data)
+        values.update(
+            {
+                "issuer": request.form.get("issuer", ""),
+                "client_id": request.form.get("client_id", ""),
+                "admin_host": request.form.get("admin_host", ""),
+                "cookie_domain": request.form.get("cookie_domain", ""),
+                "session_hours": request.form.get("session_hours", ""),
+                "admin_groups": request.form.get("admin_groups", ""),
+            }
+        )
+        return render_template("settings.html", error=str(exc), callbacks=_callbacks(), values=values), 400
+    current_app.extensions["discovery"].clear()
+    data.audit("settings.saved", subject=g.user["subject"], ip=client_ip())
+    return redirect(url_for("settings", m="saved"))
+
+
+def audit():
+    denied = _need_admin()
+    if denied:
+        return denied
+    rows = []
+    for row in store().list_audit():
+        item = dict(row)
+        item["label"] = AUDIT_LABELS.get(item["action"], item["action"])
+        rows.append(item)
+    return render_template("audit.html", rows=rows)
+
+
+def sessions():
+    denied = _need_admin()
+    if denied:
+        return denied
+    return render_template("sessions.html", rows=store().list_sessions())
+
+
+def revoke_session(session_id: str):
+    denied = _need_admin()
+    if denied:
+        return denied
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not all(ch.isalnum() or ch in "-_" for ch in session_id):
+        abort(404)
+    store().delete_session(session_id)
+    if g.user and g.user["id"] == session_id:
+        response = redirect(url_for("home"))
+        _clear(response, SESSION_COOKIE)
+        return response
+    store().audit("session.revoked", subject=g.user["subject"], ip=client_ip())
+    return redirect(url_for("sessions", m="revoked"))
+
+
+def login():
+    data = store()
+    if g.user:
+        return redirect(safe_next(request.args.get("next")))
+    if not data.oidc_ready():
+        return render_template("simple.html", title="Noch nicht eingerichtet", text="FormGate hat noch keine Verbindung zu Pocket ID."), 503
+    if normalize_host(request.host) not in _hosts(data):
+        abort(404)
+    if not _paced("login", 30, 600):
+        return _too_many()
+    try:
+        meta = _metadata(data)
+    except OidcError as exc:
+        return render_template("simple.html", title="Anmeldung nicht möglich", text=str(exc)), 502
+    pkce = new_pkce()
+    redirect_uri = f"{external_scheme()}://{request.host}/_formgate/callback"
+    target = authorization_url(
+        meta,
+        client_id=data.get_setting("oidc_client_id"),
+        redirect_uri=redirect_uri,
+        pkce=pkce,
+    )
+    txn = data.create_txn(
+        state=pkce["state"],
+        nonce=pkce["nonce"],
+        verifier=pkce["verifier"],
+        next_path=safe_next(request.args.get("next")),
+        host=request.host,
+        redirect_uri=redirect_uri,
+    )
+    response = redirect(target)
+    _plant(response, TXN_COOKIE, txn, 600)
+    return response
+
+
+def callback():
+    data = store()
+    if not data.oidc_ready() or normalize_host(request.host) not in _hosts(data):
+        abort(404)
+    if not _paced("callback", 30, 600):
+        return _too_many()
+    if request.args.get("error"):
+        data.audit("oidc.denied", ip=client_ip(), detail="abgelehnt")
+        return render_template("simple.html", title="Anmeldung abgelehnt", text="Pocket ID hat die Anmeldung abgelehnt."), 401
+    txn = data.pop_txn(request.cookies.get(TXN_COOKIE, ""))
+    state = request.args.get("state", "")
+    if not txn or len(state) != len(txn["state"]) or not secrets.compare_digest(state, txn["state"]):
+        return render_template("simple.html", title="Anmeldung ungültig", text="Die Anmeldung ist abgelaufen. Starte sie erneut."), 400
+    if normalize_host(txn["host"]) != normalize_host(request.host):
+        return render_template("simple.html", title="Anmeldung ungültig", text="Die Anmeldung gehört zu einer anderen Adresse."), 400
+    code = request.args.get("code", "")
+    if not code or len(code) > 2048:
+        return render_template("simple.html", title="Anmeldung ungültig", text="Pocket ID hat keinen Code geliefert."), 400
+    try:
+        meta = _metadata(data)
+        tokens = exchange_code(
+            meta,
+            code=code,
+            redirect_uri=txn["redirect_uri"],
+            client_id=data.get_setting("oidc_client_id"),
+            client_secret=data.client_secret(),
+            verifier=txn["verifier"],
+        )
+        claims = decode_id_token(
+            tokens["id_token"],
+            fetch_jwks(meta),
+            issuer=data.get_setting("oidc_issuer").rstrip("/"),
+            audience=data.get_setting("oidc_client_id"),
+            nonce=txn["nonce"],
+        )
+        info = fetch_userinfo(meta, tokens.get("access_token", ""))
+    except OidcError as exc:
+        data.audit("oidc.denied", ip=client_ip(), detail="token")
+        return render_template("simple.html", title="Anmeldung ungültig", text=str(exc)), 401
+    if info.get("sub") and str(info.get("sub")) != str(claims.get("sub")):
+        return render_template("simple.html", title="Anmeldung ungültig", text="Die Benutzerdaten passen nicht zum Token."), 401
+    merged = dict(claims)
+    if "groups" in info:
+        merged["groups"] = info["groups"]
+    for key in ("name", "email", "preferred_username"):
+        if info.get(key) and not merged.get(key):
+            merged[key] = info[key]
+    groups = groups_from(merged)
+    if not data.admin_subjects() and not data.admin_groups():
+        data.claim_first_admin(str(claims["sub"]))
+    session = data.create_session(
+        subject=str(claims["sub"]),
+        username=str(merged.get("preferred_username", ""))[:120],
+        email=str(merged.get("email", ""))[:200],
+        display_name=display_name(merged),
+        groups=groups,
+        ip=client_ip(),
+        user_agent=request.headers.get("User-Agent", ""),
+        id_token=tokens["id_token"] if len(tokens["id_token"]) <= 20000 else "",
+    )
+    data.audit("oidc.login", subject=session["subject"], ip=client_ip())
+    response = redirect(safe_next(txn["next_path"]))
+    _plant(response, SESSION_COOKIE, session["id"], 60 * 60 * 24 * 7)
+    _clear(response, TXN_COOKIE)
+    return response
+
+
+def logout():
+    if not g.user or not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    data = store()
+    token = data.id_token(g.user["id"])
+    subject = g.user["subject"]
+    data.delete_session(g.user["id"])
+    data.audit("session.logout", subject=subject, ip=client_ip())
+    target = _end_session(data, token)
+    if target:
+        response = redirect(target)
+    else:
+        response = current_app.make_response(render_template("logged_out.html"))
+    _clear(response, SESSION_COOKIE)
+    _clear(response, TXN_COOKIE)
+    return response
+
+
+def _save_oidc(data, *, require_secret: bool) -> dict:
+    issuer = (request.form.get("issuer") or "").strip().rstrip("/")
+    client_id = (request.form.get("client_id") or "").strip()
+    if not issuer or len(issuer) > 300 or any(ch in issuer for ch in "\r\n\x00 "):
+        raise ValueError("Die Issuer-Adresse fehlt oder ist ungültig.")
+    if not client_id or len(client_id) > 200 or any(ch in client_id for ch in "\r\n\x00 "):
+        raise ValueError("Die Client-ID fehlt oder ist ungültig.")
+    admin_host = (request.form.get("admin_host") or "").strip().lower()
+    if not valid_public_host(admin_host):
+        raise ValueError("Die Adresse dieser Oberfläche muss ein Hostname sein, ohne https://.")
+    secret = request.form.get("client_secret", "")
+    if not secret:
+        secret = data.client_secret()
+    if require_secret and not secret:
+        raise ValueError("Das Client-Geheimnis fehlt.")
+    if len(secret) > 500:
+        raise ValueError("Das Client-Geheimnis ist zu lang.")
+    domain = cookie_domain(request.form.get("cookie_domain") or "")
+    hours = session_hours(request.form.get("session_hours") or "12")
+    groups = groups_from_text(request.form.get("admin_groups") or "")
+    discover(
+        issuer,
+        allow_insecure=current_app.config["ALLOW_INSECURE_OIDC"],
+        allow_loopback=current_app.config["ALLOW_LOOPBACK"],
+    )
+    data.set_setting("oidc_issuer", issuer)
+    data.set_setting("oidc_client_id", client_id)
+    if secret:
+        data.set_client_secret(secret)
+    data.set_setting("admin_host", admin_host)
+    data.set_setting("cookie_domain", domain)
+    data.set_setting("session_hours", str(hours))
+    data.set_setting("admin_groups", ", ".join(groups))
+    current_app.extensions["discovery"].clear()
+    return {"admin_host": admin_host}
+
+
+def _save_shared_secret(app_id: int, fields: dict, *, creating: bool):
+    if fields["mode"] != "form" or fields["credential_mode"] != "shared":
+        return
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    if len(username) > 200 or any(ch in username for ch in "\r\n\x00"):
+        raise ValueError("Der Benutzername ist ungültig.")
+    if len(password) > 500:
+        raise ValueError("Das Passwort ist zu lang.")
+    existing = None if creating else store().credential(app_id, "")
+    if password:
+        if not username:
+            raise ValueError("Der Benutzername für die Anwendung fehlt.")
+        store().set_credential(app_id, "", username, password)
+        store().audit("credential.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
+        return
+    if username and existing:
+        store().set_credential(app_id, "", username, None)
+        store().audit("credential.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
+        return
+    if username and not existing:
+        raise ValueError("Das Passwort für die Anwendung fehlt.")
+
+
+def _write_user_secret(app_id: int, existing):
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    if not username or len(username) > 200 or any(ch in username for ch in "\r\n\x00"):
+        raise ValueError("Der Benutzername fehlt oder ist ungültig.")
+    if len(password) > 500:
+        raise ValueError("Das Passwort ist zu lang.")
+    if not password and not existing:
+        raise ValueError("Das Passwort fehlt.")
+    store().set_credential(app_id, g.user["subject"], username, password or None)
+
+
+def _settings_values(data) -> dict:
+    return {
+        "issuer": data.get_setting("oidc_issuer"),
+        "client_id": data.get_setting("oidc_client_id"),
+        "admin_host": data.get_setting("admin_host"),
+        "cookie_domain": data.get_setting("cookie_domain"),
+        "session_hours": data.get_setting("session_hours", "12"),
+        "admin_groups": data.get_setting("admin_groups"),
+    }
+
+
+def _draft() -> dict:
+    extra = (request.form.get("extra_fields") or "").strip()
+    return {
+        "name": request.form.get("name", ""),
+        "public_host": request.form.get("public_host", ""),
+        "upstream": request.form.get("upstream", ""),
+        "mode": request.form.get("mode", "form"),
+        "enabled": request.form.get("enabled") == "1",
+        "allowed_groups": [part.strip() for part in (request.form.get("allowed_groups") or "").split(",") if part.strip()],
+        "login_path": request.form.get("login_path", "/login"),
+        "username_field": request.form.get("username_field", "username"),
+        "password_field": request.form.get("password_field", "password"),
+        "csrf_field": request.form.get("csrf_field", ""),
+        "extra_fields": {},
+        "extra_raw": extra,
+        "success_cookie": request.form.get("success_cookie", ""),
+        "forward_host": request.form.get("forward_host", "upstream"),
+        "tls_verify": request.form.get("tls_verify") == "1",
+        "credential_mode": request.form.get("credential_mode", "shared"),
+        "username": request.form.get("username", ""),
+    }
+
+
+def _own_app(app_id: int) -> dict:
+    item = store().app_by_id(app_id)
+    if not item:
+        abort(404)
+    return item
+
+
+def _need_user():
+    if g.user:
+        return None
+    nxt = request.path or "/"
+    if request.query_string:
+        nxt += "?" + request.query_string.decode("utf-8", errors="ignore")
+    return redirect("/_formgate/login?next=" + quote(safe_next(nxt), safe="/:?&="))
+
+
+def _need_admin():
+    denied = _need_user()
+    if denied:
+        return denied
+    if not is_admin(g.user, store()):
+        abort(403)
+    return None
+
+
+def _csrf() -> bool:
+    if not g.user:
+        return False
+    got = request.form.get("csrf", "")
+    expected = g.user.get("csrf", "")
+    if not got or len(got) != len(expected):
+        return False
+    return hmac.compare_digest(got, expected)
+
+
+def _paced(bucket: str, limit: int, window: int) -> bool:
+    limiter = current_app.extensions["limiter"]
+    ip = client_ip() or "unknown"
+    peer = request.remote_addr or "local"
+    if not limiter.allow(f"{bucket}:{ip}", limit, window):
+        return False
+    return limiter.allow(f"{bucket}:peer:{peer}", max(limit * 10, limit), window)
+
+
+def _too_many():
+    return render_template("simple.html", title="Zu viele Versuche", text="Bitte warte einen Moment und versuche es erneut."), 429
+
+
+def _hosts(data) -> set[str]:
+    hosts = {normalize_host(data.get_setting("admin_host"))}
+    for item in data.list_apps():
+        hosts.add(normalize_host(item["public_host"]))
+    hosts.discard("")
+    return hosts
+
+
+def _callbacks() -> list[str]:
+    data = store()
+    scheme = external_scheme()
+    hosts = []
+    admin = data.get_setting("admin_host")
+    if admin:
+        hosts.append(admin)
+    for item in data.list_apps():
+        if item["public_host"] not in hosts:
+            hosts.append(item["public_host"])
+    return [f"{scheme}://{host}/_formgate/callback" for host in hosts]
+
+
+def _metadata(data):
+    issuer = data.get_setting("oidc_issuer").rstrip("/")
+    cache = current_app.extensions["discovery"]
+    found = cache.get(issuer)
+    now = time.monotonic()
+    if found and now - found[0] < 600:
+        return found[1]
+    meta = discover(
+        issuer,
+        allow_insecure=current_app.config["ALLOW_INSECURE_OIDC"],
+        allow_loopback=current_app.config["ALLOW_LOOPBACK"],
+    )
+    cache.clear()
+    cache[issuer] = (now, meta)
+    return meta
+
+
+def _end_session(data, token: str) -> str:
+    if not token:
+        return ""
+    try:
+        meta = _metadata(data)
+    except OidcError:
+        return ""
+    endpoint = str(meta.get("end_session_endpoint") or "")
+    if not endpoint or (urlsplit(endpoint).hostname or "").lower() != (urlsplit(data.get_setting("oidc_issuer")).hostname or "").lower():
+        return ""
+    join = "&" if "?" in endpoint else "?"
+    return endpoint + join + urlencode({"id_token_hint": token})
+
+
+def _domain():
+    value = store().get_setting("cookie_domain")
+    return value or None
+
+
+def _plant(response, name: str, value: str, max_age: int):
+    response.set_cookie(
+        name,
+        value,
+        max_age=max_age,
+        httponly=True,
+        secure=cookie_secure(),
+        samesite="Lax",
+        path="/",
+        domain=_domain(),
+    )
+
+
+def _clear(response, name: str):
+    response.delete_cookie(name, path="/", domain=_domain(), samesite="Lax", secure=cookie_secure(), httponly=True)
+
+
+def _remove_setup_file():
+    path = current_app.extensions["config_dir"] / "setup-token.txt"
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
