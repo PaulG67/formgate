@@ -90,17 +90,6 @@
   </article>
 
   <article class="card">
-    <h2>Auswahlseite für mehrere Anwendungen</h2>
-    <p>Eine Auswahlseite ist eine Domain, zum Beispiel <code>buch.gehring.li</code>. Nach der Anmeldung bei Pocket ID zeigt sie die Anwendungen, die du dort eingehängt und angehakt hast. Ein Klick öffnet die Subdomain, etwa <code>dl.buch.gehring.li</code> oder <code>lesen.buch.gehring.li</code>. Die Anmeldung gilt für diese Domain und ihre Subdomains, deshalb ist keine zweite Anmeldung nötig.</p>
-    <ol>
-      <li>Unter Auswahlseiten die Domain anlegen. Mehrere Domains sind möglich, jede mit eigener Auswahl.</li>
-      <li>Bei der Anwendung die Auswahlseite wählen, die öffentliche Adresse als Subdomain eintragen und „In der Auswahl anzeigen“ anhaken. Ohne Häkchen bleibt sie nur über ihre direkte Adresse erreichbar.</li>
-      <li>In Zoraxy je eine Regel für die Domain und für jede Subdomain. Ziel, Authentication Provider und Overwrite Host Header wie bei einer einzelnen Anwendung.</li>
-      <li>In Pocket ID die Callback-URL <code>https://buch.gehring.li/_formgate/callback</code> ergänzen, zusätzlich zu den Callbacks der Anwendungen.</li>
-    </ol>
-  </article>
-
-  <article class="card">
     <h2>5. Aus dem Internet öffnen</h2>
     <ol>
       <li><code>https://dateien.example.com</code> zuerst im LAN öffnen.</li>

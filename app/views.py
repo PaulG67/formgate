@@ -5,7 +5,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from flask import abort, current_app, g, redirect, render_template, request, url_for
 
-from app.forms import clean_app, clean_portal, cookie_domain, groups_from_text, session_hours
+from app.forms import clean_app, cookie_domain, groups_from_text, session_hours
 from app.messages import AUDIT_LABELS, NOTICES
 from app.oidc import (
     OidcError,
@@ -20,7 +20,7 @@ from app.oidc import (
     new_pkce,
 )
 from app.proxy import LoginError, credential_subject, ensure_login, probe_upstream, user_allowed
-from app.security import SESSION_COOKIE, TXN_COOKIE, client_ip, cookie_domain_for_host, cookie_secure, external_scheme, normalize_host, safe_next, same_host, valid_public_host
+from app.security import SESSION_COOKIE, TXN_COOKIE, client_ip, cookie_secure, external_scheme, normalize_host, safe_next, same_host, valid_public_host
 from app.store import token_matches
 
 
@@ -37,10 +37,6 @@ def register(app):
     app.add_url_rule("/setup", "setup", setup, methods=["GET", "POST"])
     app.add_url_rule("/", "home", home)
     app.add_url_rule("/apps/new", "new_app", new_app, methods=["GET", "POST"])
-    app.add_url_rule("/portals", "portals", portals_page)
-    app.add_url_rule("/portals/new", "new_portal", new_portal, methods=["GET", "POST"])
-    app.add_url_rule("/portals/<int:portal_id>", "edit_portal", edit_portal, methods=["GET", "POST"])
-    app.add_url_rule("/portals/<int:portal_id>/delete", "delete_portal", delete_portal, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>", "edit_app", edit_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>/test", "test_app", test_app, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>/delete", "delete_app", delete_app, methods=["GET", "POST"])
@@ -137,103 +133,12 @@ def home():
     return render_template("dashboard.html", apps=apps, scheme=external_scheme())
 
 
-def launcher():
-    portal = store().portal_by_host(request.host)
-    if not portal:
-        abort(404)
-    denied = _need_user()
-    if denied:
-        return denied
-    apps = []
-    for item in store().list_apps():
-        if item.get("portal_id") != portal["id"] or not item.get("listed") or not item["enabled"]:
-            continue
-        if user_allowed(item, g.user):
-            apps.append(item)
-    return render_template("launcher.html", portal=portal, apps=apps, scheme=external_scheme())
-
-
-def portals_page():
-    denied = _need_admin()
-    if denied:
-        return denied
-    apps = store().list_apps()
-    items = []
-    for portal in store().list_portals():
-        row = dict(portal)
-        row["listed"] = [item for item in apps if item.get("portal_id") == portal["id"] and item.get("listed")]
-        items.append(row)
-    return render_template("portals.html", portals=items, scheme=external_scheme())
-
-
-def new_portal():
-    denied = _need_admin()
-    if denied:
-        return denied
-    if request.method == "GET":
-        return render_template("portal_form.html", portal=None, error="")
-    if not _csrf():
-        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
-    if not _paced("admin", 30, 600):
-        return _too_many()
-    try:
-        fields = clean_portal(request.form, store())
-        portal_id = store().save_portal(fields)
-    except ValueError as exc:
-        return render_template("portal_form.html", portal=_portal_draft(), error=str(exc)), 400
-    store().audit("portal.created", subject=g.user["subject"], ip=client_ip(), detail=fields["host"])
-    return redirect(url_for("edit_portal", portal_id=portal_id, m="saved"))
-
-
-def edit_portal(portal_id: int):
-    denied = _need_admin()
-    if denied:
-        return denied
-    item = store().portal_by_id(portal_id)
-    if not item:
-        abort(404)
-    if request.method == "GET":
-        apps = [app for app in store().list_apps() if app.get("portal_id") == portal_id]
-        return render_template("portal_form.html", portal=item, apps=apps, error="", scheme=external_scheme())
-    if not _csrf():
-        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
-    if not _paced("admin", 30, 600):
-        return _too_many()
-    try:
-        fields = clean_portal(request.form, store(), portal_id)
-        store().save_portal(fields, portal_id)
-    except ValueError as exc:
-        draft = _portal_draft()
-        draft["id"] = portal_id
-        return render_template("portal_form.html", portal=draft, apps=[], error=str(exc)), 400
-    store().audit("portal.updated", subject=g.user["subject"], ip=client_ip(), detail=fields["host"])
-    return redirect(url_for("edit_portal", portal_id=portal_id, m="saved"))
-
-
-def delete_portal(portal_id: int):
-    denied = _need_admin()
-    if denied:
-        return denied
-    item = store().portal_by_id(portal_id)
-    if not item:
-        abort(404)
-    if request.method == "GET":
-        return render_template("portal_delete.html", portal=item, error="")
-    if not _csrf():
-        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
-    if request.form.get("confirm_name", "").strip() != item["name"]:
-        return render_template("portal_delete.html", portal=item, error="Der Name stimmt nicht überein."), 400
-    store().delete_portal(portal_id)
-    store().audit("portal.deleted", subject=g.user["subject"], ip=client_ip(), detail=item["host"])
-    return redirect(url_for("portals", m="portal-deleted"))
-
-
 def new_app():
     denied = _need_admin()
     if denied:
         return denied
     if request.method == "GET":
-        return render_template("app_form.html", app=None, error="", callbacks=_callbacks(), portals=store().list_portals())
+        return render_template("app_form.html", app=None, error="", callbacks=_callbacks())
     if not _csrf():
         abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
     if not _paced("admin", 30, 600):
@@ -243,7 +148,7 @@ def new_app():
         app_id = store().save_app(fields)
         _save_shared_secret(app_id, fields, creating=True)
     except ValueError as exc:
-        return render_template("app_form.html", app=_draft(), error=str(exc), callbacks=_callbacks(), portals=store().list_portals()), 400
+        return render_template("app_form.html", app=_draft(), error=str(exc), callbacks=_callbacks()), 400
     store().audit("app.created", subject=g.user["subject"], ip=client_ip(), app_id=app_id, detail=fields["public_host"])
     return redirect(url_for("edit_app", app_id=app_id, m="saved"))
 
@@ -264,7 +169,6 @@ def edit_app(app_id: int):
             username=username,
             error="",
             callbacks=_callbacks(),
-            portals=store().list_portals(),
         )
     if not _csrf():
         abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
@@ -277,7 +181,7 @@ def edit_app(app_id: int):
     except ValueError as exc:
         draft = _draft()
         draft["id"] = app_id
-        return render_template("app_form.html", app=draft, error=str(exc), callbacks=_callbacks(), portals=store().list_portals()), 400
+        return render_template("app_form.html", app=draft, error=str(exc), callbacks=_callbacks()), 400
     store().audit("app.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
     return redirect(url_for("edit_app", app_id=app_id, m="saved"))
 
@@ -647,13 +551,7 @@ def _draft() -> dict:
         "tls_verify": request.form.get("tls_verify") == "1",
         "credential_mode": request.form.get("credential_mode", "shared"),
         "username": request.form.get("username", ""),
-        "portal_id": int(request.form.get("portal_id")) if (request.form.get("portal_id") or "").isdigit() else None,
-        "listed": request.form.get("listed") == "1",
     }
-
-
-def _portal_draft() -> dict:
-    return {"name": request.form.get("name", ""), "host": request.form.get("host", "")}
 
 
 def _own_app(app_id: int) -> dict:
@@ -708,8 +606,6 @@ def _hosts(data) -> set[str]:
     hosts = {normalize_host(data.get_setting("admin_host"))}
     for item in data.list_apps():
         hosts.add(normalize_host(item["public_host"]))
-    for portal in data.list_portals():
-        hosts.add(normalize_host(portal["host"]))
     hosts.discard("")
     return hosts
 
@@ -741,12 +637,6 @@ def _callbacks() -> list[str]:
         seen.add(normalize_host(admin))
     for item in data.list_apps():
         host = item["public_host"]
-        if normalize_host(host) in seen:
-            continue
-        seen.add(normalize_host(host))
-        urls.append(f"https://{host}/_formgate/callback")
-    for portal in data.list_portals():
-        host = portal["host"]
         if normalize_host(host) in seen:
             continue
         seen.add(normalize_host(host))
@@ -786,12 +676,8 @@ def _end_session(data, token: str) -> str:
 
 
 def _domain():
-    data = store()
-    return cookie_domain_for_host(
-        request.host,
-        [item["host"] for item in data.list_portals()],
-        data.get_setting("cookie_domain"),
-    )
+    value = store().get_setting("cookie_domain")
+    return value or None
 
 
 def _plant(response, name: str, value: str, max_age: int):

@@ -54,32 +54,6 @@ def _field(value: str, label: str) -> str:
     return text
 
 
-def clean_portal(form, store, portal_id: int | None = None) -> dict:
-    name = (form.get("name") or "").strip()
-    if not name or len(name) > 80 or any(ch in name for ch in "\r\n\x00"):
-        raise ValueError("Der Name fehlt oder ist zu lang.")
-    host = (form.get("host") or "").strip().lower()
-    if not valid_public_host(host) or ":" in host:
-        raise ValueError("Die Adresse muss ein Domainname sein, ohne https:// und ohne Port.")
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        raise ValueError("Die Auswahlseite braucht einen Domainnamen, keine IP-Adresse.")
-    from app.security import normalize_host
-
-    admin = store.get_setting("admin_host")
-    if admin and normalize_host(host) == normalize_host(admin):
-        raise ValueError("Die Auswahlseite darf nicht die Adresse der Verwaltung sein.")
-    if store.app_by_host(host):
-        raise ValueError("Diese Adresse ist schon eine Anwendung.")
-    other = store.portal_by_host(host)
-    if other and other["id"] != portal_id:
-        raise ValueError("Diese Auswahlseite gibt es schon.")
-    return {"name": name, "host": host}
-
-
 def clean_app(form, store, app_id: int | None = None) -> dict:
     name = (form.get("name") or "").strip()
     if not name or len(name) > 80 or any(ch in name for ch in "\r\n\x00"):
@@ -139,22 +113,6 @@ def clean_app(form, store, app_id: int | None = None) -> dict:
     other = store.app_by_host(public_host)
     if other and other["id"] != app_id:
         raise ValueError("Diese öffentliche Adresse ist schon vergeben.")
-    if store.portal_by_host(public_host):
-        raise ValueError("Diese Adresse ist schon eine Auswahlseite.")
-    raw_portal = (form.get("portal_id") or "").strip()
-    portal_id = None
-    if raw_portal:
-        if not raw_portal.isdigit():
-            raise ValueError("Die Auswahlseite ist ungültig.")
-        portal = store.portal_by_id(int(raw_portal))
-        if not portal:
-            raise ValueError("Die Auswahlseite gibt es nicht.")
-        parent = normalize_host(portal["host"])
-        if not normalize_host(public_host).endswith("." + parent):
-            raise ValueError(
-                f"Die öffentliche Adresse muss eine Subdomain von {portal['host']} sein, zum Beispiel dl.{portal['host']}."
-            )
-        portal_id = portal["id"]
     return {
         "name": name,
         "public_host": public_host,
@@ -171,6 +129,4 @@ def clean_app(form, store, app_id: int | None = None) -> dict:
         "forward_host": forward_host,
         "tls_verify": form.get("tls_verify") == "1",
         "credential_mode": credential_mode,
-        "portal_id": portal_id,
-        "listed": form.get("listed") == "1" and portal_id is not None,
     }

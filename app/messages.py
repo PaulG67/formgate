@@ -1,6 +1,5 @@
 NOTICES = {
     "saved": "Gespeichert.",
-    "portal-deleted": "Auswahlseite gelöscht. Die Anwendungen bleiben über ihre Adresse erreichbar.",
     "deleted": "Anwendung gelöscht.",
     "login-ok": "Anmeldung an der Anwendung hat geklappt.",
     "upstream-ok": "Die Anwendung ist erreichbar.",
@@ -22,9 +21,6 @@ AUDIT_LABELS = {
     "oidc.denied": "Anmeldung abgelehnt",
     "session.logout": "Abmeldung",
     "session.revoked": "Sitzung beendet",
-    "portal.created": "Auswahlseite angelegt",
-    "portal.updated": "Auswahlseite geändert",
-    "portal.deleted": "Auswahlseite gelöscht",
     "app.created": "Anwendung angelegt",
     "app.updated": "Anwendung geändert",
     "app.deleted": "Anwendung gelöscht",

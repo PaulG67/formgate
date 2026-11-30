@@ -119,22 +119,6 @@ def normalize_host(value: str) -> str:
     return host
 
 
-def cookie_domain_for_host(host: str, portal_hosts: list[str], configured: str = "") -> str | None:
-    name = _without_listen_port(normalize_host(host))
-    best = ""
-    for raw in portal_hosts:
-        base = _without_listen_port(normalize_host(raw))
-        if not base or ":" in base:
-            continue
-        if name == base or name.endswith("." + base):
-            if len(base) > len(best):
-                best = base
-    if best:
-        return "." + best
-    text = (configured or "").strip()
-    return text or None
-
-
 def same_host(left: str, right: str) -> bool:
     a = normalize_host(left)
     b = normalize_host(right)

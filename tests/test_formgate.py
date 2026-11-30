@@ -16,10 +16,7 @@ from app.factory import create_app
 from app.htmlform import hidden_inputs
 from app.oidc import OidcError, decode_id_token
 from app.proxy import _rewrite_location
-from app.security import SESSION_COOKIE, cookie_domain_for_host, host_is_safe, safe_next
-from flask import Response
-
-from app.views import _domain, _plant
+from app.security import SESSION_COOKIE, host_is_safe, safe_next
 
 
 PASSWORD = "s3cret-vault-pass-9f3a7c"
@@ -199,105 +196,6 @@ def test_help_explains_publishing_an_app(tmp_path):
     assert "http://192.168.0.248:8795" in text
     assert "https://dateien.example.com/_formgate/callback" in text
     assert "8795" in text
-
-
-def _ready(tmp_path):
-    app = create_app(tmp_path, testing=True, trust_proxy=False)
-    data = app.extensions["store"]
-    data.set_setting("oidc_issuer", "https://id.example")
-    data.set_setting("oidc_client_id", "client")
-    data.set_client_secret(SECRET)
-    data.set_setting("admin_host", "admin.test")
-    data.set_admin_subjects(["user-1"])
-    return app, data
-
-
-def _app_fields(**overrides):
-    fields = {
-        "name": "Lesen",
-        "public_host": "lesen.buch.gehring.li",
-        "upstream": "http://192.168.1.20:8080",
-        "mode": "gate",
-        "enabled": True,
-        "allowed_groups": [],
-        "login_path": "/login",
-        "username_field": "username",
-        "password_field": "password",
-        "csrf_field": "",
-        "extra_fields": {},
-        "success_cookie": "",
-        "forward_host": "upstream",
-        "tls_verify": True,
-        "credential_mode": "shared",
-    }
-    fields.update(overrides)
-    return fields
-
-
-def test_portal_lists_only_its_own_apps_and_shares_the_login(tmp_path):
-    app, data = _ready(tmp_path)
-    books = data.save_portal({"name": "Bücher", "host": "buch.gehring.li"})
-    films = data.save_portal({"name": "Filme", "host": "filme.gehring.li"})
-    data.save_app(_app_fields(name="Lesen", public_host="lesen.buch.gehring.li", portal_id=books, listed=True))
-    data.save_app(_app_fields(name="Download", public_host="dl.buch.gehring.li", portal_id=books, listed=True, allowed_groups=["lesen"]))
-    data.save_app(_app_fields(name="Versteckt", public_host="still.buch.gehring.li", portal_id=books, listed=False))
-    data.save_app(_app_fields(name="Kino", public_host="kino.filme.gehring.li", portal_id=films, listed=True))
-    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
-    client = app.test_client()
-    anonymous = client.get("/", base_url="http://buch.gehring.li")
-    assert anonymous.status_code == 302
-    assert "/_formgate/login" in anonymous.headers["Location"]
-    client.set_cookie(SESSION_COOKIE, session["id"], domain=".buch.gehring.li")
-    page = client.get("/", base_url="http://buch.gehring.li")
-    text = page.get_data(as_text=True)
-    assert page.status_code == 200
-    assert "Lesen" in text
-    assert "https://lesen.buch.gehring.li/" not in text
-    assert "http://lesen.buch.gehring.li/" in text
-    assert "Download" not in text
-    assert "Versteckt" not in text
-    assert "Kino" not in text
-    unknown = client.get("/", base_url="http://fremd.buch.gehring.li")
-    assert unknown.status_code == 404
-    assert "nicht bekannt" in unknown.get_data(as_text=True)
-    with app.test_request_context("/", base_url="http://dl.buch.gehring.li"):
-        assert _domain() == ".buch.gehring.li"
-        response = Response("ok")
-        _plant(response, "probe", "value", 60)
-    assert "Domain=buch.gehring.li" in response.headers["Set-Cookie"]
-
-
-def test_app_on_a_portal_must_use_its_subdomain(tmp_path):
-    app, data = _ready(tmp_path)
-    portal_id = data.save_portal({"name": "Bücher", "host": "buch.gehring.li"})
-    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
-    client = app.test_client()
-    client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
-    rejected = client.post(
-        "/apps/new",
-        data={
-            "csrf": session["csrf"],
-            "name": "Anders",
-            "public_host": "anders.example.com",
-            "upstream": "http://192.168.1.20:8080",
-            "mode": "gate",
-            "enabled": "1",
-            "portal_id": str(portal_id),
-            "listed": "1",
-            "username_field": "username",
-            "password_field": "password",
-            "login_path": "/login",
-        },
-        base_url="http://admin.test",
-    )
-    assert rejected.status_code == 400
-    assert "Subdomain" in rejected.get_data(as_text=True)
-
-
-def test_cookie_domain_uses_the_longest_portal(tmp_path):
-    assert cookie_domain_for_host("dl.buch.gehring.li", ["gehring.li", "buch.gehring.li"]) == ".buch.gehring.li"
-    assert cookie_domain_for_host("buch.gehring.li", ["buch.gehring.li"]) == ".buch.gehring.li"
-    assert cookie_domain_for_host("admin.test", ["buch.gehring.li"], "") is None
 
 
 def test_admin_post_without_csrf_is_rejected(tmp_path):

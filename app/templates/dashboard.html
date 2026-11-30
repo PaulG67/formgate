@@ -32,7 +32,6 @@
     </header>
     <p class="tags">
       <span class="tag">{{ "Formular-Login" if app.mode == "form" else "Nur Schutz" }}</span>
-      {% if app.listed %}<span class="tag ok">In der Auswahl</span>{% endif %}
       {% if not app.enabled %}<span class="tag warn">Aus</span>{% endif %}
       {% if app.mode == "form" %}
       <span class="tag {% if app.credential_ready %}ok{% else %}warn{% endif %}">{{ "Zugangsdaten da" if app.credential_ready else "Zugangsdaten fehlen" }}</span>

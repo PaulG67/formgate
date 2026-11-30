@@ -55,7 +55,6 @@ def create_app(
         g.user = None
         g.proxied = False
         g.on_admin = _on_admin(store)
-        g.on_portal = store.portal_by_host(request.host) is not None
         session_id = request.cookies.get(SESSION_COOKIE, "")
         if not session_id:
             return None
@@ -87,14 +86,6 @@ def create_app(
 
                 return _page("Nicht aktiv", "Diese Anwendung ist in FormGate ausgeschaltet.", 403)
             return handle_proxy(app_row)
-        if store.portal_by_host(request.host):
-            if request.path != "/":
-                from app.proxy import _page
-
-                return _page("Nicht gefunden", "Diese Seite gibt es nicht.", 404)
-            from app.views import launcher
-
-            return launcher()
         _limit_body()
         if store.oidc_ready() and not g.on_admin:
             from app.proxy import _page
@@ -148,7 +139,6 @@ def create_app(
             "me": user,
             "is_admin": bool(user and is_admin(user, store)),
             "on_admin": getattr(g, "on_admin", False),
-            "on_portal": getattr(g, "on_portal", False),
             "version": VERSION,
             "scheme": external_scheme(),
         }
