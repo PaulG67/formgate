@@ -133,7 +133,12 @@ label, .choice {
   font-weight: 650;
 }
 
-.choice { font-weight: 500; }
+.choice, .check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  font-weight: 500;
+}
 
 input, select, textarea, button, .button {
   font: inherit;
@@ -152,12 +157,23 @@ input, select, textarea {
 
 textarea { resize: vertical; }
 
+.choice input,
+.check input {
+  width: 1.05rem;
+  height: 1.05rem;
+  flex: 0 0 auto;
+  margin: 0.2rem 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  accent-color: var(--accent);
+}
+
 input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 2px;
 }
-
-.check { font-weight: 500; }
 
 fieldset {
   border: 1px solid var(--line);
