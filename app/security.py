@@ -119,6 +119,30 @@ def normalize_host(value: str) -> str:
     return host
 
 
+def same_host(left: str, right: str) -> bool:
+    a = normalize_host(left)
+    b = normalize_host(right)
+    if a == b:
+        return True
+    return _without_listen_port(a) == _without_listen_port(b)
+
+
+def _without_listen_port(host: str) -> str:
+    port = "8795"
+    try:
+        from flask import current_app
+
+        port = str(current_app.config.get("PORT") or port)
+    except RuntimeError:
+        pass
+    if host.count(":") != 1:
+        return host
+    name, _, found = host.partition(":")
+    if found == port:
+        return name
+    return host
+
+
 def valid_public_host(value: str) -> bool:
     host = (value or "").strip().lower()
     if not host or any(ch in host for ch in " /\\\r\n\x00@") or host.count(":") > 1:

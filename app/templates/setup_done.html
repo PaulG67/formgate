@@ -4,7 +4,7 @@
 <article class="card narrow">
   <h1>Pocket ID ist verbunden</h1>
   <p>Die Einrichtung wurde von einer anderen Adresse gespeichert. Melde dich über die Oberfläche an:</p>
-  <p><a class="button" href="{{ scheme }}://{{ admin_host }}/_formgate/login?next=/">{{ scheme }}://{{ admin_host }}</a></p>
-  <p class="help">In Pocket ID muss diese Callback-URL eingetragen sein: <code>{{ scheme }}://{{ admin_host }}/_formgate/callback</code></p>
+  <p><a class="button" href="/_formgate/login?next=/">Anmeldung auf dieser Adresse fortsetzen</a></p>
+  <p class="help">In Pocket ID muss diese Callback-URL eingetragen sein: <code>{{ scheme }}://{{ here }}/_formgate/callback</code></p>
 </article>
 {% endblock %}

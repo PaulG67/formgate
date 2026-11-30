@@ -7,7 +7,7 @@ from flask import Flask, abort, g, request
 
 from app.crypto import VaultError, load_or_create_key
 from app.proxy import handle_proxy
-from app.security import Limiter, SESSION_COOKIE, apply_admin_headers, external_scheme, normalize_host
+from app.security import Limiter, SESSION_COOKIE, apply_admin_headers, external_scheme, same_host
 from app.store import Store, token_hash
 from app.version import VERSION
 
@@ -154,7 +154,7 @@ def create_app(
 def _on_admin(store: Store) -> bool:
     if not store.oidc_ready():
         return True
-    return normalize_host(request.host) == normalize_host(store.get_setting("admin_host"))
+    return same_host(request.host, store.get_setting("admin_host"))
 
 
 def _limit_body():

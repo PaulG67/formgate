@@ -20,11 +20,19 @@ from app.oidc import (
     new_pkce,
 )
 from app.proxy import LoginError, credential_subject, ensure_login, probe_upstream, user_allowed
-from app.security import SESSION_COOKIE, TXN_COOKIE, client_ip, cookie_secure, external_scheme, normalize_host, safe_next, valid_public_host
+from app.security import SESSION_COOKIE, TXN_COOKIE, client_ip, cookie_secure, external_scheme, normalize_host, safe_next, same_host, valid_public_host
 from app.store import token_matches
 
 
 def register(app):
+    @app.before_request
+    def oidc_return_on_any_path():
+        if request.method != "GET" or request.path == "/_formgate/callback":
+            return None
+        if request.args.get("code") and request.args.get("state"):
+            return callback()
+        return None
+
     app.add_url_rule("/health", "health", health)
     app.add_url_rule("/setup", "setup", setup, methods=["GET", "POST"])
     app.add_url_rule("/", "home", home)
@@ -71,7 +79,7 @@ def health():
 def setup():
     data = store()
     if data.oidc_ready():
-        abort(404)
+        return redirect("/_formgate/login?next=/")
     if request.method == "GET":
         return render_template(
             "setup.html",
@@ -99,9 +107,9 @@ def setup():
         ), 400
     data.audit("setup.saved", ip=client_ip())
     _remove_setup_file()
-    if normalize_host(request.host) == normalize_host(saved["admin_host"]):
+    if same_host(request.host, saved["admin_host"]):
         return redirect("/_formgate/login?next=/")
-    return render_template("setup_done.html", admin_host=saved["admin_host"], scheme=external_scheme())
+    return render_template("setup_done.html", admin_host=saved["admin_host"], scheme=external_scheme(), here=request.host)
 
 
 def home():
@@ -315,8 +323,8 @@ def login():
         return redirect(safe_next(request.args.get("next")))
     if not data.oidc_ready():
         return render_template("simple.html", title="Noch nicht eingerichtet", text="FormGate hat noch keine Verbindung zu Pocket ID."), 503
-    if normalize_host(request.host) not in _hosts(data):
-        abort(404)
+    if not _host_allowed(data):
+        return _wrong_host(data)
     if not _paced("login", 30, 600):
         return _too_many()
     try:
@@ -346,8 +354,10 @@ def login():
 
 def callback():
     data = store()
-    if not data.oidc_ready() or normalize_host(request.host) not in _hosts(data):
-        abort(404)
+    if not data.oidc_ready():
+        return render_template("simple.html", title="Noch nicht eingerichtet", text="FormGate hat noch keine Verbindung zu Pocket ID."), 503
+    if not _host_allowed(data):
+        return _wrong_host(data)
     if not _paced("callback", 30, 600):
         return _too_many()
     if request.args.get("error"):
@@ -357,7 +367,7 @@ def callback():
     state = request.args.get("state", "")
     if not txn or len(state) != len(txn["state"]) or not secrets.compare_digest(state, txn["state"]):
         return render_template("simple.html", title="Anmeldung ungültig", text="Die Anmeldung ist abgelaufen. Starte sie erneut."), 400
-    if normalize_host(txn["host"]) != normalize_host(request.host):
+    if not same_host(txn["host"], request.host):
         return render_template("simple.html", title="Anmeldung ungültig", text="Die Anmeldung gehört zu einer anderen Adresse."), 400
     code = request.args.get("code", "")
     if not code or len(code) > 2048:
@@ -590,6 +600,22 @@ def _hosts(data) -> set[str]:
         hosts.add(normalize_host(item["public_host"]))
     hosts.discard("")
     return hosts
+
+
+def _host_allowed(data) -> bool:
+    current = normalize_host(request.host)
+    return any(same_host(current, host) for host in _hosts(data))
+
+
+def _wrong_host(data):
+    admin = data.get_setting("admin_host") or "—"
+    callback = f"{external_scheme()}://{request.host}/_formgate/callback"
+    text = (
+        f"Der Browser ist über {request.host} gekommen, eingerichtet ist {admin}. "
+        f"Öffne die eingerichtete Adresse direkt. In Pocket ID muss die Callback-URL exakt {callback} lauten, "
+        f"wenn du FormGate unter dieser Adresse öffnest."
+    )
+    return render_template("simple.html", title="Falsche Adresse", text=text), 400
 
 
 def _callbacks() -> list[str]:

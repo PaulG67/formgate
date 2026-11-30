@@ -75,6 +75,21 @@ def test_id_token_must_match_issuer_audience_and_nonce():
         decode_id_token(token, {"keys": [jwk]}, issuer="https://id.example", audience="client", nonce="other")
 
 
+def test_finished_setup_does_not_end_on_a_missing_page(tmp_path):
+    app = create_app(tmp_path, trust_proxy=False, testing=True)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_setting("admin_host", "192.168.0.248")
+    client = app.test_client()
+    again = client.get("/setup", base_url="http://192.168.0.248:8795")
+    assert again.status_code == 302
+    assert again.headers["Location"].endswith("/_formgate/login?next=/")
+    returned = client.get("/setup?code=abc&state=xyz", base_url="http://192.168.0.248:8795")
+    assert returned.status_code != 404
+    assert "Diese Seite gibt es nicht".encode() not in returned.data
+
+
 def test_setup_rejects_a_wrong_token(tmp_path):
     app = create_app(tmp_path, allow_loopback=True, allow_insecure_oidc=True, testing=True)
     client = app.test_client()
