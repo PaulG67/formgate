@@ -91,6 +91,9 @@ a { color: var(--accent); }
 
 .narrow { width: min(640px, 100%); }
 
+.page-head .actions { margin: 0; }
+.page-head .button { margin-top: 0; }
+
 .page-head, .split {
   display: flex;
   gap: 1rem;
@@ -229,7 +232,23 @@ th { font-size: 0.85rem; color: var(--muted); }
 ol { margin: 0.4rem 0 0; padding-left: 1.2rem; }
 ol li { margin: 0.25rem 0; }
 
+.guide { display: grid; gap: 0.9rem; }
+.guide h2 { margin-top: 0.2rem; }
+.flow {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin: 0.8rem 0 0.2rem;
+}
+.flow div {
+  background: #f6f1e7;
+  border-radius: 12px;
+  padding: 0.7rem 0.75rem;
+}
+.flow strong { display: block; }
+.flow span { color: var(--muted); font-size: 0.9rem; overflow-wrap: anywhere; }
+
 @media (max-width: 800px) {
-  .split, .pair, .page-head { grid-template-columns: 1fr; display: grid; }
+  .split, .pair, .page-head, .flow { grid-template-columns: 1fr; display: grid; }
   .who { margin-left: 0; }
 }

@@ -7,13 +7,20 @@
     <p class="lead">Geschützt durch Pocket ID. Formular-Anwendungen bekommen Benutzer und Passwort aus dem Tresor.</p>
   </div>
   {% if is_admin %}
-  <a class="button" href="{{ url_for('new_app') }}">Anwendung anlegen</a>
+  <div class="actions">
+    <a href="{{ url_for('help') }}">Anleitung</a>
+    <a class="button" href="{{ url_for('new_app') }}">Anwendung anlegen</a>
+  </div>
   {% endif %}
 </div>
 {% if not apps %}
 <article class="card">
   <h2>Noch keine Anwendung</h2>
-  <p>Lege die erste an. In Zoraxy zeigt der Hostname auf FormGate, der Authentication Provider bleibt auf None, und Overwrite Host Header bleibt aus.</p>
+  {% if is_admin %}
+  <p>Lege die erste an. Die <a href="{{ url_for('help') }}">Anleitung</a> zeigt die Felder in FormGate, die Callback-URL in Pocket ID und die Regel in Zoraxy.</p>
+  {% else %}
+  <p>Für dich ist noch keine Anwendung freigegeben.</p>
+  {% endif %}
 </article>
 {% else %}
 <div class="cards">

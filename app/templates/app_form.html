@@ -99,12 +99,14 @@
         <li>Overwrite Host Header aus lassen.</li>
         <li>Die Anwendung nicht noch einmal selbst veröffentlichen.</li>
       </ol>
+      <p><a href="{{ url_for('help') }}">Ganze Anleitung, vom Namen bis zum Aufruf aus dem Internet</a></p>
     </article>
     <article class="card">
       <h2>In Pocket ID</h2>
       <p>Diese Callback-URL zur Anwendung hinzufügen:</p>
       {% if editing %}
-      <code class="block">{{ scheme if scheme is defined else request.scheme }}://{{ app.public_host }}/_formgate/callback</code>
+      <code class="block">https://{{ app.public_host }}/_formgate/callback</code>
+      <p class="help">Mit https, weil Zoraxy das Zertifikat für diese Adresse macht. Ohne Schrägstrich am Ende.</p>
       {% else %}
       <p class="help">Steht hier, sobald die Anwendung gespeichert ist.</p>
       {% endif %}

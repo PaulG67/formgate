@@ -157,6 +157,47 @@ def test_login_and_proxy_keep_secrets_server_side(tmp_path):
     upstream.shutdown()
 
 
+def test_help_explains_publishing_an_app(tmp_path):
+    app = create_app(tmp_path, testing=True, trust_proxy=False)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_client_secret(SECRET)
+    data.set_setting("admin_host", "admin.test")
+    data.set_admin_subjects(["user-1"])
+    data.save_app({
+        "name": "Dateien",
+        "public_host": "dateien.example.com",
+        "upstream": "http://192.168.1.20:8080",
+        "mode": "gate",
+        "enabled": True,
+        "allowed_groups": [],
+        "login_path": "/login",
+        "username_field": "username",
+        "password_field": "password",
+        "csrf_field": "",
+        "extra_fields": {},
+        "success_cookie": "",
+        "forward_host": "upstream",
+        "tls_verify": True,
+        "credential_mode": "shared",
+    })
+    client = app.test_client()
+    locked = client.get("/help", base_url="http://admin.test")
+    assert locked.status_code == 302
+    assert "/_formgate/login" in locked.headers["Location"]
+    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+    client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+    page = client.get("/help", base_url="http://admin.test")
+    assert page.status_code == 200
+    text = page.get_data(as_text=True)
+    assert "Overwrite Host Header" in text
+    assert "Authentication Provider" in text
+    assert "http://192.168.0.248:8795" in text
+    assert "https://dateien.example.com/_formgate/callback" in text
+    assert "8795" in text
+
+
 def test_admin_post_without_csrf_is_rejected(tmp_path):
     app = create_app(tmp_path, testing=True, trust_proxy=False)
     data = app.extensions["store"]

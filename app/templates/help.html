@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Hilfe · FormGate{% endblock %}
+{% block body %}
+<div class="page-head">
+  <div>
+    <h1>Hilfe</h1>
+    <p class="lead">So legst du eine Anwendung an und erreichst sie aus dem Internet. Der Browser trifft nur Zoraxy. Zoraxy schickt die Anfrage an FormGate. FormGate prüft Pocket ID und holt die Seite im LAN.</p>
+  </div>
+</div>
+
+<div class="guide">
+  <article class="card">
+    <h2>Der Weg einer Anfrage</h2>
+    <div class="flow">
+      <div><strong>Browser</strong><span>https://dateien.example.com</span></div>
+      <div><strong>Zoraxy</strong><span>Zertifikat, Ziel ist FormGate</span></div>
+      <div><strong>FormGate</strong><span>Pocket ID, dann die interne Adresse</span></div>
+      <div><strong>Anwendung</strong><span>nur im LAN, Port bleibt zu</span></div>
+    </div>
+    <p>Port 8795 und der Port der Anwendung werden am Router nicht geöffnet. Nach aussen ist nur Zoraxy erreichbar. Diese Oberfläche bleibt intern unter <code>http://192.168.0.248:8795</code>.</p>
+  </article>
+
+  <article class="card">
+    <h2>1. Den öffentlichen Namen festlegen</h2>
+    <p>Die öffentliche Adresse ist der Hostname, den jemand im Internet eintippt. Im Beispiel <code>dateien.example.com</code>. Ohne <code>https://</code>, ohne Pfad und ohne Port.</p>
+    <p>Der DNS-Eintrag dieses Namens zeigt auf dieselbe öffentliche IP, über die Zoraxy schon antwortet. Gibt es schon einen Wildcard-Eintrag, reicht die neue Regel in Zoraxy.</p>
+    <p>Dieser Name ist nicht <code>192.168.0.248</code> und nicht die Adresse dieser Oberfläche. Jede Anwendung bekommt einen eigenen Hostnamen.</p>
+  </article>
+
+  <article class="card">
+    <h2>2. Die Anwendung in FormGate anlegen</h2>
+    <p><a href="{{ url_for('new_app') }}">Anwendung anlegen</a> und die Felder so füllen:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Feld</th><th>Beispiel</th><th>Worauf es ankommt</th></tr></thead>
+        <tbody>
+          <tr><td>Name</td><td>Dateien</td><td>Nur die Anzeige in dieser Oberfläche.</td></tr>
+          <tr><td>Öffentliche Adresse</td><td><code>dateien.example.com</code></td><td>Genau der Hostname aus dem Browser. Nicht die IP von FormGate.</td></tr>
+          <tr><td>Interne Adresse</td><td><code>http://192.168.1.20:8080</code></td><td>So erreicht FormGate die Anwendung im LAN. Containername oder LAN-Adresse, mit <code>http://</code> oder <code>https://</code>. Nicht <code>127.0.0.1</code> und nicht die öffentliche Adresse.</td></tr>
+          <tr><td>Aktiv</td><td>an</td><td>Aus geschaltete Anwendungen antworten mit „Nicht aktiv“.</td></tr>
+          <tr><td>Wer darf sie öffnen</td><td>Nur Schutz oder Formular-Login</td><td>Nur Schutz, wenn die Anwendung kein Login hat. Formular-Login, wenn sie Benutzer und Passwort hat.</td></tr>
+          <tr><td>Pocket-ID-Gruppen</td><td>leer oder <code>familie</code></td><td>Namen exakt wie in Pocket ID, kommagetrennt. Leer: jede angemeldete Person.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3>Formular, nur bei Formular-Login</h3>
+    <ul>
+      <li>Login-Pfad, zum Beispiel <code>/login</code>. Das ist der Pfad auf der internen Adresse.</li>
+      <li>Benutzer-Feld und Passwort-Feld sind das <code>name</code>-Attribut im HTML der Login-Seite, oft <code>username</code> und <code>password</code>.</li>
+      <li>CSRF-Feld nur eintragen, wenn die Seite ein festes verstecktes Feld hat. Andere versteckte Felder liest FormGate selbst und schickt sie mit.</li>
+      <li>Erfolgs-Cookie leer lassen, wenn eine Weiterleitung weg von der Login-Seite Erfolg bedeutet. Sonst den Cookie-Namen eintragen, der danach vorhanden sein muss.</li>
+      <li>Host-Header auf „Interne Adresse“ lassen. „Öffentliche Adresse“ nur, wenn die Anwendung ihre Links aus dem Hostnamen baut.</li>
+      <li>TLS-Prüfung an lassen, wenn die interne Adresse ein gültiges Zertifikat hat. Aus, wenn das Zertifikat selbst signiert ist.</li>
+    </ul>
+    <h3>Zugangsdaten</h3>
+    <p>Ein gemeinsames Konto: Benutzername und Passwort hier speichern. Das Passwort wird verschlüsselt und danach nicht mehr angezeigt. Jede Person eigene Zugangsdaten: die Person trägt sie später selbst über den Link auf der Startseite ein.</p>
+    <p>Speichern, danach <strong>Verbindung prüfen</strong>. Bei Nur Schutz prüft das die interne Adresse. Bei Formular-Login prüft es die Anmeldung.</p>
+  </article>
+
+  <article class="card">
+    <h2>3. Dieselbe Anwendung in Pocket ID</h2>
+    <p>Keinen neuen Client anlegen. Den bestehenden vertraulichen FormGate-Client öffnen und diese Callback-URL hinzufügen:</p>
+    <code class="block">https://dateien.example.com/_formgate/callback</code>
+    <p>Exakt so: <code>https</code>, der öffentliche Hostname, der Pfad <code>/_formgate/callback</code>, kein Schrägstrich am Ende. Die Callback-URL dieser Oberfläche nicht löschen. Die Scopes bleiben <code>openid</code>, <code>profile</code>, <code>email</code> und <code>groups</code>.</p>
+    {% if callbacks %}
+    <p>Für diese Installation sind das aktuell:</p>
+    <ul class="codes">
+      {% for url in callbacks %}<li><code>{{ url }}</code></li>{% endfor %}
+    </ul>
+    {% endif %}
+  </article>
+
+  <article class="card">
+    <h2>4. In Zoraxy veröffentlichen</h2>
+    <p>Eine Proxy-Regel nur für diesen Hostnamen. Das Ziel ist FormGate, nicht die Anwendung.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Feld in Zoraxy</th><th>Wert</th></tr></thead>
+        <tbody>
+          <tr><td>Domain</td><td><code>dateien.example.com</code>, genau die öffentliche Adresse</td></tr>
+          <tr><td>Ziel</td><td><code>http://192.168.0.248:8795</code></td></tr>
+          <tr><td>Authentication Provider</td><td>None</td></tr>
+          <tr><td>Overwrite Host Header</td><td>aus</td></tr>
+          <tr><td>TLS</td><td>an, Zertifikat für <code>dateien.example.com</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>FormGate läuft auf Unraid unter <code>192.168.0.248</code>, Port <code>8795</code>. Diese Hilfe ist gerade unter <code>{{ gate }}</code> offen. Das Ziel in Zoraxy bleibt <code>http://192.168.0.248:8795</code>, auch wenn die Adresszeile später ein anderer Name ist.</p>
+    <p>Die Anwendung nicht ein zweites Mal in Zoraxy anlegen. Sonst geht der Browser an FormGate vorbei.</p>
+  </article>
+
+  <article class="card">
+    <h2>5. Aus dem Internet öffnen</h2>
+    <ol>
+      <li><code>https://dateien.example.com</code> zuerst im LAN öffnen.</li>
+      <li>Pocket ID meldet an. Bei Formular-Login erscheint die Anwendung, ohne dass der Browser das Passwort sieht.</li>
+      <li>Dieselbe Adresse vom Mobilfunk aus öffnen, ohne WLAN. Dann läuft der Weg wirklich von aussen.</li>
+    </ol>
+  </article>
+
+  <article class="card">
+    <h2>Wenn es hakt</h2>
+    <ul>
+      <li>Pocket ID spricht von der Callback-URL: <code>https</code> und <code>http</code> weichen ab, der Hostname ist anders, der Pfad ist <code>/callback</code> statt <code>/_formgate/callback</code>, oder am Ende steht ein Schrägstrich.</li>
+      <li>„Diese Adresse ist FormGate nicht bekannt“: der Hostname im Browser ist nicht als öffentliche Adresse gespeichert, oder Overwrite Host Header ist an.</li>
+      <li>„Diese Seite gibt es nicht“: die Adresse zeigt auf FormGate, der Pfad gehört aber weder zu FormGate noch zur Anwendung. Die Anwendung unter ihrem eigenen Namen öffnen, nicht unter <code>/setup</code>.</li>
+      <li>Verbindung prüfen schlägt fehl: FormGate erreicht die interne Adresse nicht. Ein Containername gilt nur im selben Docker-Netz. Sonst die LAN-Adresse verwenden. <code>127.0.0.1</code> ist aus Sicht von FormGate nicht die Anwendung.</li>
+      <li>Die Anmeldung an der Anwendung klappt nicht: Login-Pfad oder Feldnamen stimmen nicht. Zweiten Faktor, Captcha, Passkey und ein reines JavaScript-Login kann FormGate nicht ausfüllen. WebSockets in dieser Version auch nicht.</li>
+    </ul>
+  </article>
+</div>
+{% endblock %}

@@ -41,6 +41,7 @@ def register(app):
     app.add_url_rule("/apps/<int:app_id>/test", "test_app", test_app, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>/delete", "delete_app", delete_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>/credentials", "credentials", credentials, methods=["GET", "POST"])
+    app.add_url_rule("/help", "help", help_page)
     app.add_url_rule("/settings", "settings", settings, methods=["GET", "POST"])
     app.add_url_rule("/audit", "audit", audit)
     app.add_url_rule("/sessions", "sessions", sessions)
@@ -248,6 +249,13 @@ def credentials(app_id: int):
         ), 400
     store().audit("credential.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
     return redirect(url_for("credentials", app_id=app_id, m="creds"))
+
+
+def help_page():
+    denied = _need_admin()
+    if denied:
+        return denied
+    return render_template("help.html", callbacks=_callbacks(), gate=request.host)
 
 
 def settings():
@@ -621,14 +629,19 @@ def _wrong_host(data):
 def _callbacks() -> list[str]:
     data = store()
     scheme = external_scheme()
-    hosts = []
     admin = data.get_setting("admin_host")
+    urls = []
+    seen = set()
     if admin:
-        hosts.append(admin)
+        urls.append(f"{scheme}://{admin}/_formgate/callback")
+        seen.add(normalize_host(admin))
     for item in data.list_apps():
-        if item["public_host"] not in hosts:
-            hosts.append(item["public_host"])
-    return [f"{scheme}://{host}/_formgate/callback" for host in hosts]
+        host = item["public_host"]
+        if normalize_host(host) in seen:
+            continue
+        seen.add(normalize_host(host))
+        urls.append(f"https://{host}/_formgate/callback")
+    return urls
 
 
 def _metadata(data):
