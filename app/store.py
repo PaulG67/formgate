@@ -39,7 +39,15 @@ class Store:
             self.cx.execute("PRAGMA journal_mode=WAL")
             self.cx.execute("PRAGMA foreign_keys=ON")
             self.cx.executescript(SCHEMA)
+            self._migrate()
             self.cx.commit()
+
+    def _migrate(self):
+        columns = {row["name"] for row in self.cx.execute("PRAGMA table_info(apps)")}
+        if "portal_id" not in columns:
+            self.cx.execute("ALTER TABLE apps ADD COLUMN portal_id INTEGER")
+        if "listed" not in columns:
+            self.cx.execute("ALTER TABLE apps ADD COLUMN listed INTEGER NOT NULL DEFAULT 0")
 
     def close(self):
         self.cx.close()
@@ -144,6 +152,8 @@ class Store:
             fields["forward_host"],
             1 if fields["tls_verify"] else 0,
             fields["credential_mode"],
+            fields.get("portal_id") or None,
+            1 if fields.get("listed") and fields.get("portal_id") else 0,
             now,
         )
         with self.lock:
@@ -152,9 +162,9 @@ class Store:
                     """INSERT INTO apps (
                         name, public_host, upstream, mode, enabled, allowed_groups,
                         login_path, username_field, password_field, csrf_field, extra_fields,
-                        success_cookie, forward_host, tls_verify, credential_mode, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    payload[:15] + (now, now),
+                        success_cookie, forward_host, tls_verify, credential_mode, portal_id, listed, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    payload[:17] + (now, now),
                 )
                 app_id = int(cur.lastrowid)
             else:
@@ -162,12 +172,54 @@ class Store:
                     """UPDATE apps SET
                         name=?, public_host=?, upstream=?, mode=?, enabled=?, allowed_groups=?,
                         login_path=?, username_field=?, password_field=?, csrf_field=?, extra_fields=?,
-                        success_cookie=?, forward_host=?, tls_verify=?, credential_mode=?, updated_at=?
+                        success_cookie=?, forward_host=?, tls_verify=?, credential_mode=?, portal_id=?, listed=?, updated_at=?
                       WHERE id=?""",
                     payload + (app_id,),
                 )
             self.cx.commit()
         return app_id
+
+    def list_portals(self) -> list[dict]:
+        with self.lock:
+            rows = self.cx.execute("SELECT * FROM portals ORDER BY name COLLATE NOCASE").fetchall()
+        return [dict(row) for row in rows]
+
+    def portal_by_id(self, portal_id: int) -> dict | None:
+        with self.lock:
+            row = self.cx.execute("SELECT * FROM portals WHERE id = ?", (portal_id,)).fetchone()
+        return dict(row) if row else None
+
+    def portal_by_host(self, host: str) -> dict | None:
+        from app.security import normalize_host
+
+        wanted = normalize_host(host)
+        for item in self.list_portals():
+            if normalize_host(item["host"]) == wanted:
+                return item
+        return None
+
+    def save_portal(self, fields: dict, portal_id: int | None = None) -> int:
+        now = stamp()
+        with self.lock:
+            if portal_id is None:
+                cur = self.cx.execute(
+                    "INSERT INTO portals(name, host, created_at, updated_at) VALUES(?, ?, ?, ?)",
+                    (fields["name"], fields["host"], now, now),
+                )
+                portal_id = int(cur.lastrowid)
+            else:
+                self.cx.execute(
+                    "UPDATE portals SET name=?, host=?, updated_at=? WHERE id=?",
+                    (fields["name"], fields["host"], now, portal_id),
+                )
+            self.cx.commit()
+        return portal_id
+
+    def delete_portal(self, portal_id: int):
+        with self.lock:
+            self.cx.execute("UPDATE apps SET portal_id=NULL, listed=0, updated_at=? WHERE portal_id=?", (stamp(), portal_id))
+            self.cx.execute("DELETE FROM portals WHERE id=?", (portal_id,))
+            self.cx.commit()
 
     def delete_app(self, app_id: int):
         with self.lock:
@@ -393,6 +445,8 @@ def _app(row: sqlite3.Row) -> dict:
     item["extra_fields"] = json.loads(item["extra_fields"] or "{}")
     item["enabled"] = bool(item["enabled"])
     item["tls_verify"] = bool(item["tls_verify"])
+    item["listed"] = bool(item.get("listed"))
+    item["portal_id"] = int(item["portal_id"]) if item.get("portal_id") else None
     return item
 
 
@@ -428,6 +482,15 @@ CREATE TABLE IF NOT EXISTS apps (
     forward_host TEXT NOT NULL DEFAULT 'upstream',
     tls_verify INTEGER NOT NULL DEFAULT 1,
     credential_mode TEXT NOT NULL DEFAULT 'shared',
+    portal_id INTEGER,
+    listed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS portals (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    host TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

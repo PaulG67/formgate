@@ -19,11 +19,20 @@
     <nav class="nav">
       <a href="{{ url_for('home') }}">Anwendungen</a>
       {% if is_admin %}
+      <a href="{{ url_for('portals') }}">Auswahlseiten</a>
       <a href="{{ url_for('help') }}">Hilfe</a>
       <a href="{{ url_for('audit') }}">Protokoll</a>
       <a href="{{ url_for('sessions') }}">Sitzungen</a>
       <a href="{{ url_for('settings') }}">Einstellungen</a>
       {% endif %}
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf" value="{{ me.csrf }}">
+        <button class="ghost" type="submit">Abmelden</button>
+      </form>
+    </nav>
+    <p class="who">{{ me.display_name }}</p>
+    {% elif me and on_portal %}
+    <nav class="nav">
       <form method="post" action="{{ url_for('logout') }}">
         <input type="hidden" name="csrf" value="{{ me.csrf }}">
         <button class="ghost" type="submit">Abmelden</button>

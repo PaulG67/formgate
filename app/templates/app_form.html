@@ -20,7 +20,17 @@
       <label>Öffentliche Adresse
         <input name="public_host" required spellcheck="false" placeholder="files.example.com" value="{{ app.public_host if app else '' }}">
       </label>
-      <p class="help">Der Hostname in Zoraxy. Ohne https:// und ohne Pfad.</p>
+      <p class="help">Der Hostname in Zoraxy. Ohne https:// und ohne Pfad. Für eine Auswahlseite eine Subdomain, zum Beispiel <code>dl.buch.gehring.li</code>.</p>
+      <label>Auswahlseite
+        <select name="portal_id">
+          <option value="">Keine. Nur direkt über die Adresse erreichbar.</option>
+          {% for portal in portals %}
+          <option value="{{ portal.id }}" {% if app and app.portal_id == portal.id %}selected{% endif %}>{{ portal.name }} · {{ portal.host }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="listed" value="1" {% if not app or app.listed %}checked{% endif %}> In der Auswahl nach der Anmeldung anzeigen</label>
+      <p class="help">Ohne Häkchen bleibt die Anwendung erreichbar, erscheint aber nicht auf der Auswahlseite. Ohne Auswahlseite gilt nur die direkte Adresse.</p>
       <label>Interne Adresse
         <input name="upstream" required spellcheck="false" placeholder="http://192.168.1.10:8080" value="{{ app.upstream if app else '' }}">
       </label>
