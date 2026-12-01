@@ -26,6 +26,7 @@ AUDIT_LABELS = {
     "app.updated": "Anwendung geändert",
     "app.deleted": "Anwendung gelöscht",
     "credential.updated": "Zugangsdaten gespeichert",
+    "form.detected": "Login-Felder erkannt",
     "form.login_ok": "Formular-Anmeldung",
     "form.login_failed": "Formular-Anmeldung fehlgeschlagen",
     "access.denied": "Zugriff verweigert",

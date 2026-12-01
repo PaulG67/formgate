@@ -45,7 +45,7 @@
     </div>
     <h3>Formular, nur bei Formular-Login</h3>
     <ul>
-      <li>Login-Pfad, zum Beispiel <code>/login</code>. Das ist der Pfad auf der internen Adresse.</li>
+      <li>Login-Pfad, zum Beispiel <code>/login</code>. Das ist der Pfad auf der internen Adresse. <strong>Felder erkennen</strong> liest diese Seite und trägt Benutzer-Feld, Passwort-Feld, CSRF, Zusatzfelder, Host-Header und TLS ein.</li>
       <li>Benutzer-Feld und Passwort-Feld sind das <code>name</code>-Attribut im HTML der Login-Seite, oft <code>username</code> und <code>password</code>.</li>
       <li>CSRF-Feld nur eintragen, wenn die Seite ein festes verstecktes Feld hat. Andere versteckte Felder liest FormGate selbst und schickt sie mit.</li>
       <li>Erfolgs-Cookie leer lassen, wenn eine Weiterleitung weg von der Login-Seite Erfolg bedeutet. Sonst den Cookie-Namen eintragen, der danach vorhanden sein muss.</li>

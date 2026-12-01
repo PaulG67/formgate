@@ -9,8 +9,10 @@
 <div class="split">
   <form class="card" method="post" action="{{ url_for('edit_app', app_id=app.id) if editing else url_for('new_app') }}" autocomplete="off">
     <h1>{{ app.name if editing else "Neue Anwendung" }}</h1>
+    {% if detected %}<p class="notice" role="status">{{ detected }}</p>{% endif %}
     {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <input type="hidden" name="csrf" value="{{ me.csrf }}">
+    {% if editing %}<input type="hidden" name="app_id" value="{{ app.id }}">{% endif %}
 
     <fieldset>
       <legend>Adresse</legend>
@@ -40,7 +42,7 @@
 
     <fieldset>
       <legend>Formular</legend>
-      <p class="help">Diese Felder gelten nur für Formular-Login. Versteckte Felder der Login-Seite, zum Beispiel ein CSRF-Token, werden automatisch mitgeschickt.</p>
+      <p class="help">Diese Felder gelten nur für Formular-Login. Felder erkennen liest die Login-Seite über die öffentliche Adresse. Zeigt die schon auf FormGate, wird die interne Adresse gelesen. Versteckte Felder schickt FormGate automatisch mit.</p>
       <label>Login-Pfad
         <input name="login_path" value="{{ app.login_path if app else '/login' }}">
       </label>
@@ -86,6 +88,7 @@
       <p class="help">Das Passwort wird verschlüsselt gespeichert und danach nicht mehr angezeigt. Ein gemeinsames Konto gilt für alle. Bei eigenen Zugangsdaten speichert dieses Formular dein Konto; andere Personen tragen ihres über den Link auf der Startseite ein.</p>
     </fieldset>
 
+    <button type="submit" class="alt" formaction="{{ url_for('detect_fields') }}">Felder erkennen</button>
     <button type="submit">Speichern</button>
   </form>
 

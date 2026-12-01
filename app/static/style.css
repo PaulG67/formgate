@@ -198,6 +198,13 @@ button, .button, .danger-button {
   cursor: pointer;
 }
 
+button.alt {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  margin-right: 0.4rem;
+}
+
 button.ghost {
   margin-top: 0;
   background: transparent;

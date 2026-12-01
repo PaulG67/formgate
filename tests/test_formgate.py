@@ -253,6 +253,80 @@ def test_saved_password_is_used_when_checking_the_connection(tmp_path):
     assert "no-shared-creds" not in checked.headers["Location"]
 
 
+def test_detect_reads_login_fields_from_the_app(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    page = """<form method="post" action="/login">
+<input type="hidden" name="_token" value="abc">
+<input type="email" name="user">
+<input type="password" name="pass">
+<input type="checkbox" name="remember" value="1" checked>
+</form>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            host = self.headers.get("Host", "")
+            if self.path.startswith("/login") and host == "127.0.0.1":
+                body = page.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Set-Cookie", "prelogin=1; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_port
+    try:
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+        response = client.post(
+            "/apps/detect",
+            data={
+                "csrf": session["csrf"],
+                "name": "Dateien",
+                "public_host": "127.0.0.1",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": "1",
+                "credential_mode": "shared",
+                "login_path": "/login",
+                "username_field": "username",
+                "password_field": "password",
+            },
+            base_url="http://admin.test",
+        )
+        assert response.status_code == 200
+        text = response.get_data(as_text=True)
+        assert 'value="user"' in text
+        assert 'value="pass"' in text
+        assert 'value="_token"' in text
+        assert "remember" in text
+        assert "Erfolgs-Cookie bleibt leer" in text
+        assert "prelogin" in text
+        assert 'value="public" selected' in text or "selected" in text
+        assert 'name="tls_verify"' in text
+        assert 'name="tls_verify" value="1" checked' not in text
+    finally:
+        server.shutdown()
+
+
 def test_admin_post_without_csrf_is_rejected(tmp_path):
     app = create_app(tmp_path, testing=True, trust_proxy=False)
     data = app.extensions["store"]

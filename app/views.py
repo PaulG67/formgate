@@ -5,6 +5,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from flask import abort, current_app, g, redirect, render_template, request, url_for
 
+from app.formdetect import DetectError, detect_login_form
 from app.forms import clean_app, cookie_domain, groups_from_text, session_hours
 from app.messages import AUDIT_LABELS, NOTICES
 from app.oidc import (
@@ -37,6 +38,7 @@ def register(app):
     app.add_url_rule("/setup", "setup", setup, methods=["GET", "POST"])
     app.add_url_rule("/", "home", home)
     app.add_url_rule("/apps/new", "new_app", new_app, methods=["GET", "POST"])
+    app.add_url_rule("/apps/detect", "detect_fields", detect_fields, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>", "edit_app", edit_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>/test", "test_app", test_app, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>/delete", "delete_app", delete_app, methods=["GET", "POST"])
@@ -131,6 +133,42 @@ def home():
             item["can_open"] = item["enabled"] and user_allowed(item, g.user)
             apps.append(item)
     return render_template("dashboard.html", apps=apps, scheme=external_scheme())
+
+
+def detect_fields():
+    denied = _need_admin()
+    if denied:
+        return denied
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("detect", 10, 600):
+        return _too_many()
+    draft = _draft()
+    raw_id = (request.form.get("app_id") or "").strip()
+    if raw_id.isdigit():
+        draft["id"] = int(raw_id)
+    if request.form.get("mode") != "form":
+        return render_template(
+            "app_form.html",
+            app=draft,
+            error="Felder erkennen gilt nur für Formular-Login.",
+            callbacks=_callbacks(),
+        ), 400
+    try:
+        found = detect_login_form(
+            request.form.get("public_host", ""),
+            request.form.get("upstream", ""),
+            request.form.get("login_path", ""),
+            allow_loopback=bool(current_app.config.get("ALLOW_LOOPBACK")),
+        )
+    except DetectError as exc:
+        return render_template("app_form.html", app=draft, error=str(exc), callbacks=_callbacks()), 400
+    for key in ("login_path", "username_field", "password_field", "csrf_field", "extra_fields", "extra_raw", "forward_host"):
+        draft[key] = found[key]
+    if found["tls_checked"]:
+        draft["tls_verify"] = found["tls_verify"]
+    store().audit("form.detected", subject=g.user["subject"], ip=client_ip(), detail=draft.get("public_host", ""))
+    return render_template("app_form.html", app=draft, error="", callbacks=_callbacks(), detected=found["summary"])
 
 
 def new_app():
