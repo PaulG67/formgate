@@ -175,7 +175,7 @@ def ensure_login(app_row: dict, user: dict, *, force: bool = False):
         return
     cred = store.credential(app_row["id"], credential_subject(app_row, user))
     if not cred or not cred.get("username") or not cred.get("password"):
-        raise LoginError("no-creds")
+        raise LoginError("no-creds" if app_row.get("credential_mode") == "user" else "no-shared-creds")
     with _lock_for(app_row["id"], subject):
         cookies, updated = store.get_jar(app_row["id"], subject)
         if not force and _jar_fresh(cookies, updated, app_row.get("success_cookie") or ""):

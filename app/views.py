@@ -160,8 +160,9 @@ def edit_app(app_id: int):
     item = _own_app(app_id)
     if request.method == "GET":
         username = ""
-        if item["mode"] == "form" and item["credential_mode"] == "shared":
-            cred = store().credential(app_id, "")
+        if item["mode"] == "form":
+            subject = g.user["subject"] if item["credential_mode"] == "user" else ""
+            cred = store().credential(app_id, subject)
             username = cred["username"] if cred else ""
         return render_template(
             "app_form.html",
@@ -485,23 +486,24 @@ def _save_oidc(data, *, require_secret: bool) -> dict:
 
 
 def _save_shared_secret(app_id: int, fields: dict, *, creating: bool):
-    if fields["mode"] != "form" or fields["credential_mode"] != "shared":
+    if fields["mode"] != "form":
         return
+    subject = g.user["subject"] if fields["credential_mode"] == "user" else ""
     username = (request.form.get("username") or "").strip()
     password = request.form.get("password") or ""
     if len(username) > 200 or any(ch in username for ch in "\r\n\x00"):
         raise ValueError("Der Benutzername ist ungültig.")
     if len(password) > 500:
         raise ValueError("Das Passwort ist zu lang.")
-    existing = None if creating else store().credential(app_id, "")
+    existing = None if creating else store().credential(app_id, subject)
     if password:
         if not username:
             raise ValueError("Der Benutzername für die Anwendung fehlt.")
-        store().set_credential(app_id, "", username, password)
+        store().set_credential(app_id, subject, username, password)
         store().audit("credential.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
         return
     if username and existing:
-        store().set_credential(app_id, "", username, None)
+        store().set_credential(app_id, subject, username, None)
         store().audit("credential.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
         return
     if username and not existing:

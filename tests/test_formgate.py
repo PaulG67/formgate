@@ -198,6 +198,61 @@ def test_help_explains_publishing_an_app(tmp_path):
     assert "8795" in text
 
 
+def test_saved_password_is_used_when_checking_the_connection(tmp_path):
+    app = create_app(tmp_path, testing=True, trust_proxy=False)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_client_secret(SECRET)
+    data.set_setting("admin_host", "admin.test")
+    data.set_admin_subjects(["user-1"])
+    app_id = data.save_app({
+        "name": "Dateien",
+        "public_host": "files.test",
+        "upstream": "http://192.168.1.40:8080",
+        "mode": "form",
+        "enabled": True,
+        "allowed_groups": [],
+        "login_path": "/login",
+        "username_field": "username",
+        "password_field": "password",
+        "csrf_field": "",
+        "extra_fields": {},
+        "success_cookie": "",
+        "forward_host": "upstream",
+        "tls_verify": True,
+        "credential_mode": "user",
+    })
+    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+    client = app.test_client()
+    client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+    saved = client.post(
+        f"/apps/{app_id}",
+        data={
+            "csrf": session["csrf"],
+            "name": "Dateien",
+            "public_host": "files.test",
+            "upstream": "http://192.168.1.40:8080",
+            "mode": "form",
+            "enabled": "1",
+            "credential_mode": "user",
+            "username": "shelf-user",
+            "password": PASSWORD,
+            "login_path": "/login",
+            "username_field": "username",
+            "password_field": "password",
+        },
+        base_url="http://admin.test",
+    )
+    assert saved.status_code == 302
+    stored = data.credential(app_id, "user-1")
+    assert stored["username"] == "shelf-user"
+    assert stored["password"] == PASSWORD
+    checked = client.post(f"/apps/{app_id}/test", data={"csrf": session["csrf"]}, base_url="http://admin.test")
+    assert "no-creds" not in checked.headers["Location"]
+    assert "no-shared-creds" not in checked.headers["Location"]
+
+
 def test_admin_post_without_csrf_is_rejected(tmp_path):
     app = create_app(tmp_path, testing=True, trust_proxy=False)
     data = app.extensions["store"]

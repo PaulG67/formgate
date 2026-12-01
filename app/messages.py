@@ -9,7 +9,8 @@ NOTICES = {
     "password-page": "Die Anwendung zeigt weiter ein Passwortfeld. Zugangsdaten, Feldnamen oder der Login-Pfad passen nicht.",
     "network": "Die interne Adresse ist nicht erreichbar.",
     "blocked": "Die interne Adresse ist nicht erlaubt. Lokalhost und Link-Local sind gesperrt.",
-    "no-creds": "Für dich sind noch keine Zugangsdaten hinterlegt.",
+    "no-creds": "Für dein Konto sind noch keine Zugangsdaten hinterlegt. Benutzername und Passwort eintragen und speichern.",
+    "no-shared-creds": "Für diese Anwendung ist noch kein Benutzername mit Passwort gespeichert. Beides eintragen und speichern, danach die Verbindung prüfen.",
     "cookie": "Nach der Anmeldung fehlt das Cookie, an dem Erfolg erkannt werden soll.",
     "login-failed": "Anmeldung an der Anwendung ist fehlgeschlagen.",
 }
