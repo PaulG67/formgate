@@ -1,4 +1,6 @@
+import base64
 import gzip
+import json
 import threading
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -123,7 +125,122 @@ def _check_upstream(hostname: str):
         raise LoginError("blocked")
 
 
+def _is_navidrome(app_row: dict) -> bool:
+    extra = app_row.get("extra_fields") or {}
+    return isinstance(extra, dict) and extra.get("formgate_login") == "navidrome"
+
+
+def _navidrome_session(cookies: list) -> dict:
+    for item in cookies or []:
+        if item.get("name") != "formgate-nd":
+            continue
+        try:
+            data = json.loads(base64.b64decode(str(item.get("value") or "")))
+        except (ValueError, TypeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _navidrome_token(cookies: list) -> str:
+    token = _navidrome_session(cookies).get("token") or ""
+    if not isinstance(token, str) or not token or any(ch in token for ch in "\r\n "):
+        return ""
+    return token
+
+
+def _navidrome_login(app_row: dict, username: str, password: str) -> list:
+    upstream = app_row["upstream"].rstrip("/")
+    parts = urlsplit(upstream)
+    hostname = parts.hostname or ""
+    _check_upstream(hostname)
+    login_path = app_row.get("login_path") or "/auth/login"
+    if urlsplit(login_path).scheme or urlsplit(login_path).netloc or not login_path.startswith("/"):
+        raise LoginError("login-failed")
+    timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
+            response = client.post(
+                upstream + login_path,
+                json={"username": username, "password": password},
+                headers={"Accept": "application/json"},
+            )
+            if response.status_code in (401, 403):
+                raise LoginError("json-denied")
+            if response.status_code != 200:
+                raise LoginError("login-failed")
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise LoginError("login-failed") from exc
+            token = data.get("token") if isinstance(data, dict) else ""
+            if not isinstance(token, str) or not token:
+                raise LoginError("login-failed")
+            payload = {
+                "token": token,
+                "id": str(data.get("id") or ""),
+                "name": str(data.get("name") or ""),
+                "username": str(data.get("username") or username),
+                "isAdmin": bool(data.get("isAdmin")),
+                "avatar": str(data.get("avatar") or ""),
+                "subsonicSalt": str(data.get("subsonicSalt") or ""),
+                "subsonicToken": str(data.get("subsonicToken") or ""),
+            }
+            raw = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+            return [
+                {
+                    "name": "formgate-nd",
+                    "value": raw,
+                    "domain": hostname,
+                    "path": "/",
+                    "secure": False,
+                    "expires": None,
+                }
+            ]
+    except LoginError:
+        raise
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc
+
+
+def _inject_navidrome(body: bytes, cookies: list) -> bytes:
+    session = _navidrome_session(cookies)
+    if not session.get("token"):
+        return body
+    text = body.decode("utf-8", errors="replace")
+    lowered = text.lower()
+    if "navidrome" not in lowered or 'id="root"' not in lowered:
+        return body
+    raw = ""
+    for item in cookies or []:
+        if item.get("name") == "formgate-nd":
+            raw = str(item.get("value") or "")
+    script = (
+        "<script>(function(){try{var e=JSON.parse(atob("
+        + json.dumps(raw)
+        + "));if(e.token)localStorage.setItem('token',e.token);"
+        "if(e.id)localStorage.setItem('userId',String(e.id));"
+        "localStorage.setItem('name',e.name||'');"
+        "localStorage.setItem('username',e.username||'');"
+        "if(e.avatar)localStorage.setItem('avatar',e.avatar);"
+        "localStorage.setItem('role',e.isAdmin?'admin':'regular');"
+        "localStorage.setItem('subsonic-salt',e.subsonicSalt||'');"
+        "localStorage.setItem('subsonic-token',e.subsonicToken||'');"
+        "localStorage.setItem('is-authenticated','true');"
+        "}catch(err){}})();</script>"
+    )
+    start = lowered.find("<body")
+    if start < 0:
+        return body
+    end = text.find(">", start)
+    if end < 0:
+        return body
+    return (text[: end + 1] + script + text[end + 1 :]).encode("utf-8")
+
+
 def form_login(app_row: dict, username: str, password: str) -> list:
+    if _is_navidrome(app_row):
+        return _navidrome_login(app_row, username, password)
     upstream = app_row["upstream"].rstrip("/")
     parts = urlsplit(upstream)
     hostname = parts.hostname or ""
@@ -210,6 +327,17 @@ def _request_headers(app_row: dict) -> dict:
     headers["X-Forwarded-Proto"] = external_scheme()
     headers["X-Forwarded-For"] = client_ip()
     headers["X-Real-IP"] = client_ip()
+    return headers
+
+
+def _with_navidrome_auth(headers: dict, cookies: list) -> dict:
+    token = _navidrome_token(cookies)
+    if not token:
+        return headers
+    for key in list(headers):
+        if key.lower() == "x-nd-authorization":
+            del headers[key]
+    headers["X-ND-Authorization"] = "Bearer " + token
     return headers
 
 
@@ -313,6 +441,8 @@ def _cookie_header(items: list, hostname: str) -> str:
         if domain and domain != host and not host.endswith("." + domain):
             continue
         name = str(item.get("name") or "")
+        if name.startswith("formgate-"):
+            continue
         value = str(item.get("value") or "")
         if not name or any(ch in name + value for ch in "\r\n;"):
             continue
@@ -342,6 +472,8 @@ def _send(app_row: dict, user: dict):
     timeout = httpx.Timeout(5.0, read=600.0, write=120.0, pool=5.0)
     client = httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True)))
     headers = _request_headers(app_row)
+    if _is_navidrome(app_row):
+        headers = _with_navidrome_auth(headers, cookies)
     cookie_header = _cookie_header(cookies, upstream.hostname or "")
     if cookie_header:
         headers["Cookie"] = cookie_header
@@ -379,6 +511,11 @@ def _finish(app_row: dict, user: dict, client, upstream_response, previous: list
         raw = upstream_response.read()
         if len(raw) <= MAX_REWRITE:
             body, rewritten = _rewrite_body(raw, upstream_response, app_row)
+            if _is_navidrome(app_row):
+                injected = _inject_navidrome(body, previous)
+                if injected != body:
+                    body = injected
+                    rewritten = True
             headers = _response_headers(upstream_response, app_row, rewritten)
             _close(upstream_response, client)
             g.proxied = True

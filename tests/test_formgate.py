@@ -1,3 +1,4 @@
+import base64
 import json
 import threading
 import time
@@ -323,6 +324,147 @@ def test_detect_reads_login_fields_from_the_app(tmp_path):
         assert 'value="public" selected' in text or "selected" in text
         assert 'name="tls_verify"' in text
         assert 'name="tls_verify" value="1" checked' not in text
+    finally:
+        server.shutdown()
+
+
+def test_navidrome_login_is_detected_and_replayed(tmp_path):
+    page = """<!DOCTYPE html><html><head><title>Navidrome</title>
+<script>window.__APP_CONFIG__ = "{\\"firstTime\\":false}"</script>
+</head><body><div id="root"></div></body></html>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.seen.append(
+                (self.path, self.headers.get("Cookie", ""), self.headers.get("X-ND-Authorization", ""))
+            )
+            if self.path.startswith("/app"):
+                body = page.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/api/song") and self.headers.get("X-ND-Authorization") == "Bearer nd-token":
+                body = b"TRACK"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            self.server.content_type = self.headers.get("Content-Type", "")
+            if self.path.startswith("/auth/login"):
+                data = json.loads(raw.decode("utf-8"))
+                if data.get("username") == "ada" and data.get("password") == PASSWORD:
+                    body = json.dumps(
+                        {
+                            "token": "nd-token",
+                            "id": "u1",
+                            "name": "Ada",
+                            "username": "ada",
+                            "isAdmin": False,
+                            "subsonicSalt": "salt",
+                            "subsonicToken": "tok",
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.seen = []
+    server.content_type = ""
+    port = server.server_port
+    try:
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+        detected = client.post(
+            "/apps/detect",
+            data={
+                "csrf": session["csrf"],
+                "name": "Musik",
+                "public_host": f"127.0.0.1:{port}",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": "1",
+                "credential_mode": "shared",
+                "login_path": "/app/#/login",
+            },
+            base_url="http://admin.test",
+        )
+        assert detected.status_code == 200
+        text = detected.get_data(as_text=True)
+        assert 'value="/auth/login"' in text
+        assert 'value="username"' in text
+        assert 'value="password"' in text
+        assert "formgate_login" in text
+        assert "navidrome" in text
+        assert "Navidrome erkannt" in text
+        app_id = data.save_app(
+            {
+                "name": "Musik",
+                "public_host": "music.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": "/auth/login",
+                "username_field": "username",
+                "password_field": "password",
+                "csrf_field": "",
+                "extra_fields": {"formgate_login": "navidrome"},
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="music.test")
+        opened = client.get("/app/", base_url="http://music.test")
+        assert opened.status_code == 200
+        html = opened.get_data(as_text=True)
+        assert "localStorage.setItem('token'" in html
+        assert "is-authenticated" in html
+        encoded = html.split("atob(", 1)[1].split(")", 1)[0]
+        session_json = json.loads(base64.b64decode(json.loads(encoded)))
+        assert session_json["token"] == "nd-token"
+        assert session_json["username"] == "ada"
+        assert PASSWORD not in html
+        assert server.content_type.startswith("application/json")
+        assert b'"username": "ada"' in server.posted or b'"username":"ada"' in server.posted
+        song = client.get("/api/song", base_url="http://music.test")
+        assert song.status_code == 200
+        assert song.get_data() == b"TRACK"
+        forwarded = [item for item in server.seen if item[0].startswith("/api/song")]
+        assert forwarded
+        assert "formgate-nd" not in forwarded[-1][1]
+        assert forwarded[-1][2] == "Bearer nd-token"
     finally:
         server.shutdown()
 

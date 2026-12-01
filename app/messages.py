@@ -12,6 +12,7 @@ NOTICES = {
     "no-creds": "Für dein Konto sind noch keine Zugangsdaten hinterlegt. Benutzername und Passwort eintragen und speichern.",
     "no-shared-creds": "Für diese Anwendung ist noch kein Benutzername mit Passwort gespeichert. Beides eintragen und speichern, danach die Verbindung prüfen.",
     "cookie": "Nach der Anmeldung fehlt das Cookie, an dem Erfolg erkannt werden soll.",
+    "json-denied": "Die Anwendung hat Benutzername oder Passwort abgelehnt.",
     "login-failed": "Anmeldung an der Anwendung ist fehlgeschlagen.",
 }
 

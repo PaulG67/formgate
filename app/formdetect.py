@@ -9,7 +9,7 @@ from app.security import host_is_safe, valid_public_host, valid_upstream
 
 USER_HINTS = ("user", "email", "login", "mail", "account")
 CSRF_HINTS = ("csrf", "xsrf", "token", "authenticity", "verification")
-TRY_PATHS = ("/login", "/signin", "/sign-in", "/auth/login", "/account/login", "/")
+TRY_PATHS = ("/login", "/signin", "/sign-in", "/auth/login", "/account/login", "/app/", "/")
 
 
 class DetectError(Exception):
@@ -119,6 +119,7 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
         "forward_host": found["forward_host"],
         "tls_verify": found["tls_verify"],
         "tls_checked": found["tls_checked"],
+        "app_kind": found.get("app_kind") or "form",
         "summary": summary,
     }
 
@@ -134,6 +135,8 @@ def _bases(host: str, upstream: str) -> list[tuple[str, str]]:
 
 def _paths(login_path: str) -> list[str]:
     given = (login_path or "/login").strip() or "/login"
+    if "#" in given:
+        given = given.split("#", 1)[0] or "/"
     if not given.startswith("/"):
         given = "/" + given
     paths = []
@@ -172,22 +175,37 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
         if not page:
             continue
         parsed = parse_login_form(page["body"])
-        if not parsed:
-            continue
         final = urlsplit(page["url"])
-        return {
-            "login_path": final.path or path,
-            "username_field": parsed["username_field"],
-            "password_field": parsed["password_field"],
-            "csrf_field": parsed["csrf_field"],
-            "extra_fields": parsed["extra_fields"],
+        shared = {
             "forward_host": "public" if host_header else "upstream",
             "tls_verify": bool(kind == "upstream" and verify and root.scheme == "https"),
             "tls_checked": kind == "upstream",
             "where": page["url"],
             "cookies": page["cookies"],
-            "action": parsed["action"],
         }
+        if parsed:
+            return {
+                "login_path": final.path or path,
+                "username_field": parsed["username_field"],
+                "password_field": parsed["password_field"],
+                "csrf_field": parsed["csrf_field"],
+                "extra_fields": parsed["extra_fields"],
+                "action": parsed["action"],
+                "app_kind": "form",
+                **shared,
+            }
+        if _looks_like_navidrome(page["body"]):
+            return {
+                "login_path": _navidrome_login_path(page["body"]),
+                "username_field": "username",
+                "password_field": "password",
+                "csrf_field": "",
+                "extra_fields": {"formgate_login": "navidrome"},
+                "action": "/auth/login",
+                "app_kind": "navidrome",
+                **shared,
+                "cookies": [],
+            }
     if tried and unreachable == tried:
         raise _Unreachable()
     return None
@@ -235,12 +253,32 @@ def _cookie_names(response: httpx.Response) -> list[str]:
     return names
 
 
+def _looks_like_navidrome(body: str) -> bool:
+    text = body.lower()
+    return "navidrome" in text and ("__app_config__" in text or 'id="root"' in text)
+
+
+def _navidrome_login_path(body: str) -> str:
+    compact = body.replace("\\", "").replace(" ", "")
+    if '"firstTime":true' in compact:
+        return "/auth/createAdmin"
+    return "/auth/login"
+
+
 def _looks_like_formgate(body: str) -> bool:
     text = body.lower()
     return "/_formgate/" in text or "pocket id" in text and "formgate" in text
 
 
 def _summary(found: dict) -> str:
+    if found.get("app_kind") == "navidrome":
+        return (
+            f"Navidrome erkannt: {found['where']}. "
+            "Die Seite hat kein HTML-Formular. Die Anmeldung geht als JSON an "
+            f"{found['login_path']}. Benutzer-Feld username, Passwort-Feld password. "
+            "FormGate meldet dich an und setzt die Sitzung im Browser. "
+            "Das Zusatzfeld formgate_login muss stehen bleiben. Erfolgs-Cookie bleibt leer."
+        )
     parts = [
         f"Login-Seite gelesen: {found['where']}.",
         f"Benutzer-Feld {found['username_field']}, Passwort-Feld {found['password_field']}.",

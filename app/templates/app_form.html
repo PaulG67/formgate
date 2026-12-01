@@ -42,7 +42,7 @@
 
     <fieldset>
       <legend>Formular</legend>
-      <p class="help">Diese Felder gelten nur für Formular-Login. Felder erkennen liest die Login-Seite über die öffentliche Adresse. Zeigt die schon auf FormGate, wird die interne Adresse gelesen. Versteckte Felder schickt FormGate automatisch mit.</p>
+      <p class="help">Diese Felder gelten nur für Formular-Login. Felder erkennen liest die Login-Seite über die öffentliche Adresse. Zeigt die schon auf FormGate, wird die interne Adresse gelesen. Versteckte Felder schickt FormGate automatisch mit. Navidrome hat kein HTML-Formular: erkannt wird die JSON-Anmeldung, und die Sitzung wird im Browser gesetzt.</p>
       <label>Login-Pfad
         <input name="login_path" value="{{ app.login_path if app else '/login' }}">
       </label>
