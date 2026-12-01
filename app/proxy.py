@@ -1,5 +1,4 @@
 import base64
-import gzip
 import json
 import threading
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -354,13 +353,13 @@ def _rewrite_location(value: str, app_row: dict) -> str:
     return urlunsplit(target._replace(scheme=public.scheme, netloc=public.netloc))
 
 
-def _response_headers(response: httpx.Response, app_row: dict, rewritten: bool) -> list:
+def _response_headers(response: httpx.Response, app_row: dict, rewritten: bool, *, decoded: bool = False) -> list:
     items = []
     for key, value in response.headers.items():
         low = key.lower()
         if low in STRIP_RESPONSE:
             continue
-        if rewritten and low in ("content-length", "content-encoding", "etag", "content-md5"):
+        if (rewritten or decoded) and low in ("content-length", "content-encoding", "etag", "content-md5"):
             continue
         if "\n" in value or "\r" in value:
             continue
@@ -370,19 +369,17 @@ def _response_headers(response: httpx.Response, app_row: dict, rewritten: bool) 
     return items
 
 
+def _content_was_decoded(response: httpx.Response) -> bool:
+    supported = {"gzip", "x-gzip", "deflate", "br", "zstd"}
+    values = [part.strip().lower() for part in response.headers.get_list("content-encoding")]
+    return bool(values) and all(part in supported for part in values)
+
+
 def _rewrite_body(raw: bytes, response: httpx.Response, app_row: dict) -> tuple[bytes, bool]:
     ctype = response.headers.get("content-type", "").lower()
     if "text/html" not in ctype and "text/css" not in ctype:
         return raw, False
-    encoding = response.headers.get("content-encoding", "").lower()
     data = raw
-    if encoding == "gzip":
-        try:
-            data = gzip.decompress(raw)
-        except OSError:
-            return raw, False
-    elif encoding and encoding != "identity":
-        return raw, False
     upstream = app_row["upstream"].rstrip("/")
     netloc = urlsplit(upstream).netloc
     public = f"{external_scheme()}://{request.host}"
@@ -507,6 +504,7 @@ def _finish(app_row: dict, user: dict, client, upstream_response, previous: list
     rewriteable = "text/html" in ctype or "text/css" in ctype
     length = upstream_response.headers.get("content-length")
     too_big = length is not None and length.isdigit() and int(length) > MAX_REWRITE
+    decoded = _content_was_decoded(upstream_response)
     if rewriteable and not too_big:
         raw = upstream_response.read()
         if len(raw) <= MAX_REWRITE:
@@ -516,15 +514,19 @@ def _finish(app_row: dict, user: dict, client, upstream_response, previous: list
                 if injected != body:
                     body = injected
                     rewritten = True
-            headers = _response_headers(upstream_response, app_row, rewritten)
+            headers = _response_headers(upstream_response, app_row, rewritten, decoded=decoded)
             _close(upstream_response, client)
             g.proxied = True
             return Response(body, status=status, headers=headers)
+        headers = _response_headers(upstream_response, app_row, False, decoded=True)
+        _close(upstream_response, client)
+        g.proxied = True
+        return Response(raw, status=status, headers=headers)
     headers = _response_headers(upstream_response, app_row, False)
 
     def generate():
         try:
-            for chunk in upstream_response.iter_bytes():
+            for chunk in upstream_response.iter_raw():
                 yield chunk
         finally:
             _close(upstream_response, client)
@@ -584,6 +586,9 @@ def handle_proxy(app_row: dict):
     user = g.user
     store = current_app.extensions["store"]
     if not user:
+        dest = (request.headers.get("Sec-Fetch-Dest") or "").lower()
+        if dest and dest != "document":
+            return Response(status=401)
         nxt = request.path or "/"
         if request.query_string:
             nxt += "?" + request.query_string.decode("utf-8", errors="ignore")

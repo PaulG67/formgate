@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import threading
 import time
@@ -156,6 +157,78 @@ def test_login_and_proxy_keep_secrets_server_side(tmp_path):
         rewritten = _rewrite_location(f"http://127.0.0.1:{upstream.server_port}/docs", data.app_by_id(app_id))
     assert rewritten == "http://files.test/docs"
     upstream.shutdown()
+
+
+def test_compressed_assets_stay_readable(tmp_path):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/app/assets/app.js"):
+                payload = gzip.compress(b'console.log("ok")')
+                content_type = "text/javascript; charset=utf-8"
+            elif self.path.startswith("/style.css"):
+                payload = gzip.compress(f"body{{background:url(http://127.0.0.1:{self.server.server_port}/x)}}".encode())
+                content_type = "text/css; charset=utf-8"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    try:
+        app = create_app(tmp_path, allow_loopback=True, trust_proxy=False, testing=True)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        data.save_app(
+            {
+                "name": "Musik",
+                "public_host": "music.test",
+                "upstream": f"http://127.0.0.1:{server.server_port}",
+                "mode": "gate",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": "/login",
+                "username_field": "username",
+                "password_field": "password",
+                "csrf_field": "",
+                "extra_fields": {},
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="music.test")
+        script = client.get("/app/assets/app.js", base_url="http://music.test")
+        assert script.status_code == 200
+        assert script.headers.get("Content-Encoding", "").lower() == "gzip"
+        assert gzip.decompress(script.data) == b'console.log("ok")'
+        style = client.get("/style.css", base_url="http://music.test")
+        assert style.status_code == 200
+        assert not style.headers.get("Content-Encoding")
+        assert b"body{background:url(http://music.test/x)}" in style.data
+        anonymous = app.test_client()
+        manifest = anonymous.get("/app/manifest.webmanifest", base_url="http://music.test", headers={"Sec-Fetch-Dest": "manifest"})
+        assert manifest.status_code == 401
+        document = anonymous.get("/app/", base_url="http://music.test")
+        assert document.status_code == 302
+        assert "/_formgate/login" in document.headers["Location"]
+    finally:
+        server.shutdown()
 
 
 def test_help_explains_publishing_an_app(tmp_path):
