@@ -167,7 +167,7 @@ def detect_fields():
         draft[key] = found[key]
     if found["tls_checked"]:
         draft["tls_verify"] = found["tls_verify"]
-    if found.get("app_kind") == "navidrome":
+    if found.get("app_kind") in ("navidrome", "json"):
         draft["success_cookie"] = ""
     store().audit("form.detected", subject=g.user["subject"], ip=client_ip(), detail=draft.get("public_host", ""))
     return render_template("app_form.html", app=draft, error="", callbacks=_callbacks(), detected=found["summary"])

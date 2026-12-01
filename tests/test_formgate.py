@@ -401,6 +401,180 @@ def test_detect_reads_login_fields_from_the_app(tmp_path):
         server.shutdown()
 
 
+def test_loose_fields_and_script_login_are_read():
+    from app.formdetect import parse_login_form, parse_script_login
+
+    loose = parse_login_form('<div><input type="email" name="user"><input type="password" name="secret"></div>')
+    assert loose["username_field"] == "user"
+    assert loose["password_field"] == "secret"
+    script = """
+    function login(user, pass) {
+      return fetch("/api/session", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: user, password: pass})
+      }).then(function (r) { return r.json(); }).then(function (data) {
+        localStorage.setItem("accessToken", data.access_token);
+        localStorage.setItem("is-authenticated", "true");
+      });
+    }
+    function auth(headers) {
+      headers["Authorization"] = "Bearer " + localStorage.getItem("accessToken");
+    }
+    """
+    found = parse_script_login(script)
+    assert found["login_path"] == "/api/session"
+    assert found["username_field"] == "email"
+    assert found["password_field"] == "password"
+    assert found["token_field"] == "access_token"
+    assert found["header"] == "Authorization"
+    assert ["accessToken", "access_token"] in found["store"]
+    assert ["is-authenticated", "=true"] in found["store"]
+
+
+def test_script_login_is_detected_and_replayed(tmp_path):
+    page = '<!DOCTYPE html><html><body><div id="app"></div><script src="/assets/app.js"></script></body></html>'
+    script = """
+    function login(user, pass) {
+      return fetch("/api/session", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: user, password: pass})}).then(function (r) { return r.json(); })
+        .then(function (data) { localStorage.setItem("accessToken", data.access_token); });
+    }
+    function auth(headers) { headers["Authorization"] = "Bearer " + localStorage.getItem("accessToken"); }
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.seen.append((self.path, self.headers.get("Authorization", "")))
+            if self.path.startswith("/assets/app.js"):
+                body = script.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/app"):
+                body = page.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/api/items") and self.headers.get("Authorization") == "Bearer app-token":
+                body = b"ITEM"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            self.server.content_type = self.headers.get("Content-Type", "")
+            if self.path.startswith("/api/session"):
+                data = json.loads(raw.decode("utf-8"))
+                if data.get("email") == "ada" and data.get("password") == PASSWORD:
+                    body = json.dumps({"access_token": "app-token", "name": "Ada"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.seen = []
+    server.content_type = ""
+    port = server.server_port
+    try:
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+        detected = client.post(
+            "/apps/detect",
+            data={
+                "csrf": session["csrf"],
+                "name": "App",
+                "public_host": f"127.0.0.1:{port}",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": "1",
+                "credential_mode": "shared",
+                "login_path": "/app/",
+            },
+            base_url="http://admin.test",
+        )
+        assert detected.status_code == 200
+        text = detected.get_data(as_text=True)
+        assert 'value="/api/session"' in text
+        assert 'value="email"' in text
+        assert 'value="password"' in text
+        assert "formgate_login" in text
+        assert "formgate_header" in text
+        assert "accessToken" in text
+        assert "Skript-Anmeldung erkannt" in text
+        app_id = data.save_app(
+            {
+                "name": "App",
+                "public_host": "app.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": "/api/session",
+                "username_field": "email",
+                "password_field": "password",
+                "csrf_field": "",
+                "extra_fields": {
+                    "formgate_login": "json",
+                    "formgate_token": "access_token",
+                    "formgate_header": "Authorization",
+                    "formgate_prefix": "Bearer",
+                    "formgate_store": '[["accessToken","access_token"]]',
+                },
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="app.test")
+        opened = client.get("/app/", base_url="http://app.test")
+        assert opened.status_code == 200
+        html = opened.get_data(as_text=True)
+        assert "localStorage.setItem" in html
+        assert PASSWORD not in html
+        assert server.content_type.startswith("application/json")
+        sent = json.loads(server.posted.decode("utf-8"))
+        assert sent["email"] == "ada"
+        assert sent["password"] == PASSWORD
+        item = client.get("/api/items", base_url="http://app.test")
+        assert item.status_code == 200
+        assert item.get_data() == b"ITEM"
+    finally:
+        server.shutdown()
+
+
 def test_navidrome_login_is_detected_and_replayed(tmp_path):
     page = """<!DOCTYPE html><html><head><title>Navidrome</title>
 <script>window.__APP_CONFIG__ = "{\\"firstTime\\":false}"</script>

@@ -237,9 +237,177 @@ def _inject_navidrome(body: bytes, cookies: list) -> bytes:
     return (text[: end + 1] + script + text[end + 1 :]).encode("utf-8")
 
 
+def _json_profile(app_row: dict) -> dict | None:
+    extra = app_row.get("extra_fields") or {}
+    if isinstance(extra, dict) and extra.get("formgate_login") == "json":
+        return extra
+    return None
+
+
+def _json_session(cookies: list) -> dict:
+    for item in cookies or []:
+        if item.get("name") != "formgate-json":
+            continue
+        try:
+            data = json.loads(base64.b64decode(str(item.get("value") or "")))
+        except (ValueError, TypeError):
+            return {}
+        body = data.get("body") if isinstance(data, dict) else None
+        return body if isinstance(body, dict) else {}
+    return {}
+
+
+def _json_token(cookies: list, preferred: str) -> str:
+    body = _json_session(cookies)
+    if preferred and isinstance(body.get(preferred), str) and body[preferred]:
+        return body[preferred]
+    for key in ("access_token", "id_token", "token", "jwt", "sessionToken", "session"):
+        value = body.get(key)
+        if isinstance(value, str) and value and "\n" not in value and "\r" not in value:
+            return value
+    return ""
+
+
+def _json_login(app_row: dict, username: str, password: str) -> list:
+    profile = _json_profile(app_row) or {}
+    upstream = app_row["upstream"].rstrip("/")
+    parts = urlsplit(upstream)
+    hostname = parts.hostname or ""
+    _check_upstream(hostname)
+    login_path = app_row.get("login_path") or "/login"
+    if urlsplit(login_path).scheme or urlsplit(login_path).netloc or not login_path.startswith("/"):
+        raise LoginError("login-failed")
+    user_field = app_row.get("username_field") or "username"
+    pass_field = app_row.get("password_field") or "password"
+    timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
+            response = client.post(
+                upstream + login_path,
+                json={user_field: username, pass_field: password},
+                headers={"Accept": "application/json"},
+            )
+            if response.status_code in (401, 403):
+                raise LoginError("json-denied")
+            if response.status_code != 200:
+                raise LoginError("login-failed")
+            data = {}
+            try:
+                loaded = response.json()
+            except ValueError:
+                loaded = None
+            if isinstance(loaded, dict):
+                data = _scalar_body(loaded)
+            cookies = _dump_cookies(client)
+            token = ""
+            preferred = str(profile.get("formgate_token") or "")
+            if preferred and isinstance(data.get(preferred), str):
+                token = data[preferred]
+            elif any(isinstance(data.get(key), str) and data.get(key) for key in ("access_token", "id_token", "token", "jwt")):
+                token = "present"
+            if not cookies and not token and not profile.get("formgate_store"):
+                raise LoginError("login-failed")
+            if data:
+                raw = base64.b64encode(json.dumps({"body": data}, separators=(",", ":")).encode("utf-8")).decode("ascii")
+                cookies.append(
+                    {
+                        "name": "formgate-json",
+                        "value": raw,
+                        "domain": hostname,
+                        "path": "/",
+                        "secure": False,
+                        "expires": None,
+                    }
+                )
+            return cookies
+    except LoginError:
+        raise
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc
+
+
+def _scalar_body(data: dict) -> dict:
+    kept = {}
+    for key, value in list(data.items())[:40]:
+        name = str(key)[:64]
+        if isinstance(value, str):
+            kept[name] = value[:4000]
+        elif isinstance(value, bool) or isinstance(value, (int, float)):
+            kept[name] = value
+    for nest in ("data", "result", "user"):
+        inner = data.get(nest)
+        if not isinstance(inner, dict):
+            continue
+        for key, value in list(inner.items())[:20]:
+            if key in kept or not isinstance(value, (str, int, float, bool)):
+                continue
+            kept[str(key)[:64]] = value[:4000] if isinstance(value, str) else value
+    return kept
+
+
+def _inject_json(body: bytes, cookies: list, app_row: dict) -> bytes:
+    profile = _json_profile(app_row) or {}
+    raw_store = str(profile.get("formgate_store") or "")
+    if not raw_store:
+        return body
+    try:
+        mapping = json.loads(raw_store)
+    except ValueError:
+        return body
+    if not isinstance(mapping, list) or not mapping:
+        return body
+    session = _json_session(cookies)
+    if not session:
+        return body
+    text = body.decode("utf-8", errors="replace")
+    lowered = text.lower()
+    start = lowered.find("<body")
+    if start < 0:
+        return body
+    end = text.find(">", start)
+    if end < 0:
+        return body
+    blob = base64.b64encode(json.dumps(session, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    mapped = base64.b64encode(json.dumps(mapping, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    script = (
+        "<script>(function(){try{var e=JSON.parse(atob("
+        + json.dumps(blob)
+        + "));var map=JSON.parse(atob("
+        + json.dumps(mapped)
+        + "));map.forEach(function(pair){var key=pair[0],src=pair[1];if(!key||typeof src!=='string')return;"
+        "if(src.charAt(0)==='='){localStorage.setItem(key,src.slice(1));return;}"
+        "var v=e[src];if(v===undefined||v===null||v==='')return;"
+        "localStorage.setItem(key,typeof v==='string'?v:String(v));});}catch(err){}})();</script>"
+    )
+    return (text[: end + 1] + script + text[end + 1 :]).encode("utf-8")
+
+
+def _with_json_auth(headers: dict, cookies: list, app_row: dict) -> dict:
+    profile = _json_profile(app_row) or {}
+    name = str(profile.get("formgate_header") or "")
+    if not name or len(name) > 48 or any(ch in name for ch in "\r\n ") or not all(ch.isalnum() or ch == "-" for ch in name):
+        return headers
+    token = _json_token(cookies, str(profile.get("formgate_token") or ""))
+    if not token or any(ch in token for ch in "\r\n"):
+        return headers
+    prefix = str(profile.get("formgate_prefix") or "")
+    value = token
+    if prefix and not token.lower().startswith(prefix.lower()):
+        value = prefix + " " + token
+    if any(ch in value for ch in "\r\n"):
+        return headers
+    for key in list(headers):
+        if key.lower() == name.lower():
+            del headers[key]
+    headers[name] = value
+    return headers
+
+
 def form_login(app_row: dict, username: str, password: str) -> list:
     if _is_navidrome(app_row):
         return _navidrome_login(app_row, username, password)
+    if _json_profile(app_row):
+        return _json_login(app_row, username, password)
     upstream = app_row["upstream"].rstrip("/")
     parts = urlsplit(upstream)
     hostname = parts.hostname or ""
@@ -258,6 +426,8 @@ def form_login(app_row: dict, username: str, password: str) -> list:
             extra = app_row.get("extra_fields") or {}
             if isinstance(extra, dict):
                 for key, value in extra.items():
+                    if str(key).startswith("formgate_"):
+                        continue
                     fields[str(key)] = str(value)
             csrf_field = app_row.get("csrf_field") or ""
             if csrf_field and csrf_field not in hidden:
@@ -471,6 +641,8 @@ def _send(app_row: dict, user: dict):
     headers = _request_headers(app_row)
     if _is_navidrome(app_row):
         headers = _with_navidrome_auth(headers, cookies)
+    elif _json_profile(app_row):
+        headers = _with_json_auth(headers, cookies, app_row)
     cookie_header = _cookie_header(cookies, upstream.hostname or "")
     if cookie_header:
         headers["Cookie"] = cookie_header
@@ -511,6 +683,11 @@ def _finish(app_row: dict, user: dict, client, upstream_response, previous: list
             body, rewritten = _rewrite_body(raw, upstream_response, app_row)
             if _is_navidrome(app_row):
                 injected = _inject_navidrome(body, previous)
+                if injected != body:
+                    body = injected
+                    rewritten = True
+            elif _json_profile(app_row):
+                injected = _inject_json(body, previous, app_row)
                 if injected != body:
                     body = injected
                     rewritten = True

@@ -1,4 +1,5 @@
 import json
+import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -25,6 +26,7 @@ class _Forms(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.forms = []
         self.current = None
+        self.loose = []
 
     def handle_starttag(self, tag, attrs):
         names = {key.lower(): (value or "") for key, value in attrs}
@@ -34,16 +36,18 @@ class _Forms(HTMLParser):
             self.current = {"action": names.get("action", ""), "fields": []}
             self.forms.append(self.current)
             return
-        if kind != "input" or self.current is None:
+        if kind != "input":
             return
-        self.current["fields"].append(
-            {
-                "type": names.get("type", "text").lower() or "text",
-                "name": names.get("name", "").strip(),
-                "value": names.get("value", ""),
-                "checked": "checked" in present,
-            }
-        )
+        field = {
+            "type": names.get("type", "text").lower() or "text",
+            "name": names.get("name", "").strip(),
+            "value": names.get("value", ""),
+            "checked": "checked" in present,
+        }
+        if self.current is None:
+            self.loose.append(field)
+            return
+        self.current["fields"].append(field)
 
 
 def parse_login_form(html: str) -> dict | None:
@@ -51,35 +55,43 @@ def parse_login_form(html: str) -> dict | None:
     parser.feed(html or "")
     parser.close()
     for form in parser.forms:
-        passwords = [field for field in form["fields"] if field["type"] == "password" and _named(field["name"])]
-        if not passwords:
-            continue
-        password = _best(passwords, ("password", "passwd", "pass"))
-        users = [field for field in form["fields"] if _user_score(field) > 0 and _named(field["name"])]
-        if not users:
-            continue
-        username = max(users, key=_user_score)
-        csrf = ""
-        hidden = [field for field in form["fields"] if field["type"] == "hidden" and _named(field["name"])]
-        ranked = sorted(hidden, key=lambda field: _csrf_score(field["name"]), reverse=True)
-        if ranked and _csrf_score(ranked[0]["name"]) > 0:
-            csrf = ranked[0]["name"]
-        extra = {}
-        for field in form["fields"]:
-            if field["name"] in (username["name"], password["name"], csrf):
-                continue
-            if field["type"] == "checkbox" and field["checked"] and _named(field["name"]):
-                extra[field["name"]] = field["value"] or "1"
-                if len(extra) >= 20:
-                    break
-        return {
-            "action": form["action"],
-            "username_field": username["name"],
-            "password_field": password["name"],
-            "csrf_field": csrf,
-            "extra_fields": extra,
-        }
+        found = _login_from_fields(form)
+        if found:
+            return found
+    if parser.loose:
+        return _login_from_fields({"action": "", "fields": parser.loose})
     return None
+
+
+def _login_from_fields(form: dict) -> dict | None:
+    passwords = [field for field in form["fields"] if field["type"] == "password" and _named(field["name"])]
+    if not passwords:
+        return None
+    password = _best(passwords, ("password", "passwd", "pass"))
+    users = [field for field in form["fields"] if _user_score(field) > 0 and _named(field["name"])]
+    if not users:
+        return None
+    username = max(users, key=_user_score)
+    csrf = ""
+    hidden = [field for field in form["fields"] if field["type"] == "hidden" and _named(field["name"])]
+    ranked = sorted(hidden, key=lambda field: _csrf_score(field["name"]), reverse=True)
+    if ranked and _csrf_score(ranked[0]["name"]) > 0:
+        csrf = ranked[0]["name"]
+    extra = {}
+    for field in form["fields"]:
+        if field["name"] in (username["name"], password["name"], csrf):
+            continue
+        if field["type"] == "checkbox" and field["checked"] and _named(field["name"]):
+            extra[field["name"]] = field["value"] or "1"
+            if len(extra) >= 20:
+                break
+    return {
+        "action": form["action"],
+        "username_field": username["name"],
+        "password_field": password["name"],
+        "csrf_field": csrf,
+        "extra_fields": extra,
+    }
 
 
 def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow_loopback: bool) -> dict:
@@ -105,7 +117,7 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
             break
     if not found:
         raise DetectError(
-            "Auf der öffentlichen Adresse und auf der internen Adresse war keine Login-Seite mit Benutzer- und Passwortfeld zu finden."
+            "Auf der öffentlichen Adresse und auf der internen Adresse war kein Login zu finden, weder als Formular noch im Skript der Seite."
         )
     extra_raw = json.dumps(found["extra_fields"], ensure_ascii=False, indent=2) if found["extra_fields"] else ""
     summary = _summary(found)
@@ -206,12 +218,30 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
                 **shared,
                 "cookies": [],
             }
+        scripted = _script_login_on_page(
+            page,
+            verify=verify and root.scheme == "https",
+            host_header=host_header,
+            allow_loopback=allow_loopback,
+        )
+        if scripted:
+            return {
+                "login_path": scripted["login_path"],
+                "username_field": scripted["username_field"],
+                "password_field": scripted["password_field"],
+                "csrf_field": "",
+                "extra_fields": scripted["extra_fields"],
+                "action": scripted["login_path"],
+                "app_kind": "json",
+                **shared,
+                "cookies": [],
+            }
     if tried and unreachable == tried:
         raise _Unreachable()
     return None
 
 
-def _read(url: str, *, verify: bool, host_header: str, allow_loopback: bool) -> dict | None:
+def _read(url: str, *, verify: bool, host_header: str, allow_loopback: bool, limit: int = 1_000_000) -> dict | None:
     current = url
     try:
         with httpx.Client(timeout=httpx.Timeout(3.0, read=5.0), follow_redirects=False, verify=verify) as client:
@@ -234,7 +264,7 @@ def _read(url: str, *, verify: bool, host_header: str, allow_loopback: bool) -> 
                     continue
                 if response.status_code >= 400:
                     return None
-                body = response.content[:1_000_000].decode("utf-8", errors="replace")
+                body = response.content[:limit].decode("utf-8", errors="replace")
                 if _looks_like_formgate(body):
                     return None
                 return {"url": str(response.url), "body": body, "cookies": _cookie_names(response)}
@@ -251,6 +281,265 @@ def _cookie_names(response: httpx.Response) -> list[str]:
         if _named(name) and name not in names:
             names.append(name)
     return names
+
+
+_PATH_RE = re.compile(r"""['"`](/(?:[^'"`\s?#]{1,120}))['"`]""")
+_USER_KEY_RE = re.compile(r"""['"]?(username|user|email|login|mail|account)['"]?\s*:""")
+_PASS_KEY_RE = re.compile(r"""['"]?(password|passwd|pass|pwd)['"]?\s*:""")
+_STORE_RE = re.compile(
+    r"""localStorage\.setItem\(\s*(['"])([^'"]+)\1\s*,\s*(?:([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)|(['"])([^'"]*)\5)"""
+)
+_HEADER_RE = re.compile(r"""['"]((?:Authorization)|(?:X-[A-Za-z0-9-]{2,48}))['"]""")
+_TOKEN_FIELDS = ("access_token", "id_token", "token", "jwt", "sessiontoken", "session")
+
+
+class _Scripts(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.srcs = []
+        self.inline = []
+        self._chunks = []
+        self._capture = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "script":
+            return
+        names = {key.lower(): value or "" for key, value in attrs}
+        src = names.get("src", "").strip()
+        if src:
+            self.srcs.append(src)
+            return
+        self._capture = True
+        self._chunks = []
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self._capture:
+            self.inline.append("".join(self._chunks))
+            self._capture = False
+
+    def handle_data(self, data):
+        if self._capture:
+            self._chunks.append(data)
+
+
+def parse_script_login(text: str) -> dict | None:
+    best = None
+    for match in _PATH_RE.finditer(text or ""):
+        path = _plain_login_path(match.group(1))
+        if not path:
+            continue
+        start = max(0, match.start() - 2000)
+        end = min(len(text), match.end() + 4000)
+        window = text[start:end]
+        if not _window_is_login(window):
+            continue
+        users = [item.group(1) for item in _USER_KEY_RE.finditer(window)]
+        passwords = [item.group(1) for item in _PASS_KEY_RE.finditer(window)]
+        if not users or not passwords:
+            continue
+        username = max(users, key=lambda name: _hint_rank(name, ("username", "email", "user", "mail", "account", "login")))
+        password = max(passwords, key=lambda name: _hint_rank(name, ("password", "passwd", "pass", "pwd")))
+        store = _storage_pairs(window)
+        token_field = _token_field(store)
+        header, prefix = _auth_header(text, match.start())
+        score = _path_score(path) + (4 if "json.stringify" in window.lower() else 0) + (3 if "fetch(" in window.lower() else 0)
+        if header:
+            score += 2
+        found = {
+            "login_path": path,
+            "username_field": username,
+            "password_field": password,
+            "token_field": token_field,
+            "header": header,
+            "prefix": prefix,
+            "store": store,
+            "score": score,
+        }
+        if best is None or found["score"] > best["score"]:
+            best = found
+    if not best:
+        return None
+    best.pop("score", None)
+    return best
+
+
+def _script_login_on_page(page: dict, *, verify: bool, host_header: str, allow_loopback: bool) -> dict | None:
+    body = page.get("body") or ""
+    reader = _Scripts()
+    reader.feed(body)
+    reader.close()
+    texts = list(reader.inline)
+    found = _best_script(texts)
+    if found:
+        return _json_extra(found)
+    urls = []
+    for src in reader.srcs:
+        absolute = _same_host_script(page.get("url") or "", src)
+        if absolute and absolute not in urls:
+            urls.append(absolute)
+    urls.sort(key=_script_rank, reverse=True)
+    for script_url in urls[:6]:
+        try:
+            loaded = _read(
+                script_url,
+                verify=verify,
+                host_header=host_header,
+                allow_loopback=allow_loopback,
+                limit=3_000_000,
+            )
+        except _Unreachable:
+            continue
+        if not loaded:
+            continue
+        found = parse_script_login(loaded["body"])
+        if found:
+            return _json_extra(found)
+    return None
+
+
+def _json_extra(found: dict) -> dict:
+    extra = {"formgate_login": "json"}
+    if found.get("token_field"):
+        extra["formgate_token"] = found["token_field"]
+    if found.get("header"):
+        extra["formgate_header"] = found["header"]
+        if found.get("prefix"):
+            extra["formgate_prefix"] = found["prefix"]
+    if found.get("store"):
+        extra["formgate_store"] = json.dumps(found["store"], ensure_ascii=False, separators=(",", ":"))
+    return {
+        "login_path": found["login_path"],
+        "username_field": found["username_field"],
+        "password_field": found["password_field"],
+        "extra_fields": extra,
+    }
+
+
+def _best_script(texts: list[str]) -> dict | None:
+    best = None
+    for text in texts:
+        found = parse_script_login(text)
+        if not found:
+            continue
+        if best is None:
+            best = found
+    return best
+
+
+def _plain_login_path(path: str) -> str:
+    clean = (path or "").split("?", 1)[0].split("#", 1)[0]
+    if not clean.startswith("/") or clean.startswith("//") or ".." in clean.split("/"):
+        return ""
+    if len(clean) > 120 or any(ch in clean for ch in "\r\n\x00\\ "):
+        return ""
+    low = clean.lower()
+    if not any(word in low for word in ("login", "signin", "sign-in", "auth", "session", "token", "authenticate")):
+        return ""
+    return clean
+
+
+def _window_is_login(window: str) -> bool:
+    if not _USER_KEY_RE.search(window) or not _PASS_KEY_RE.search(window):
+        return False
+    low = window.lower()
+    return "json.stringify" in low or "fetch(" in low or "xmlhttprequest" in low or "axios" in low or ("post" in low and "method" in low)
+
+
+def _storage_pairs(window: str) -> list:
+    pairs = []
+    seen = set()
+    for match in _STORE_RE.finditer(window):
+        key = match.group(2)
+        prop = match.group(4) or ""
+        literal = match.group(6)
+        if not _named(key) or key in seen:
+            continue
+        if prop and _named(prop):
+            pairs.append([key, prop])
+            seen.add(key)
+        elif literal is not None and _keep_literal(key, literal):
+            pairs.append([key, "=" + literal])
+            seen.add(key)
+        if len(pairs) >= 12:
+            break
+    return pairs
+
+
+def _keep_literal(key: str, value: str) -> bool:
+    low = key.lower()
+    if len(value) > 80 or any(ch in value for ch in "\r\n"):
+        return False
+    return any(word in low for word in ("auth", "token", "session", "login"))
+
+
+def _token_field(store: list) -> str:
+    props = [pair[1] for pair in store if not str(pair[1]).startswith("=")]
+    for name in _TOKEN_FIELDS:
+        for prop in props:
+            if prop.lower() == name:
+                return prop
+    for prop in props:
+        if "token" in prop.lower():
+            return prop
+    return ""
+
+
+def _auth_header(text: str, anchor: int) -> tuple[str, str]:
+    bearer_at = [match.start() for match in re.finditer(r"Bearer", text)]
+    best = None
+    for match in _HEADER_RE.finditer(text):
+        distance = min((abs(match.start() - pos) for pos in bearer_at), default=10_000)
+        near_login = abs(match.start() - anchor) < 2500
+        if distance > 800 and not (near_login and match.group(1) == "Authorization"):
+            continue
+        if best is None or distance < best[0]:
+            best = (distance, match.group(1))
+    if not best:
+        return "", ""
+    return best[1], "Bearer"
+
+
+def _path_score(path: str) -> int:
+    low = path.lower()
+    score = 0
+    if "/login" in low or low.endswith("login"):
+        score += 5
+    if "signin" in low or "sign-in" in low:
+        score += 4
+    if "session" in low:
+        score += 3
+    if "auth" in low:
+        score += 2
+    return score
+
+
+def _hint_rank(name: str, hints: tuple[str, ...]) -> int:
+    low = name.lower()
+    return sum(2 if hint == low else 0 for hint in hints)
+
+
+def _script_rank(url: str) -> int:
+    low = url.lower()
+    score = 0
+    for word, points in (("login", 5), ("auth", 4), ("index", 3), ("main", 3), ("app", 2), ("bundle", 2)):
+        if word in low:
+            score += points
+    return score
+
+
+def _same_host_script(page_url: str, src: str) -> str:
+    if not src or src.startswith(("data:", "blob:", "javascript:")):
+        return ""
+    absolute = urljoin(page_url, src)
+    page = urlsplit(page_url)
+    target = urlsplit(absolute)
+    if target.scheme not in ("http", "https"):
+        return ""
+    if (target.hostname or "").lower() != (page.hostname or "").lower():
+        return ""
+    if (target.port or (443 if target.scheme == "https" else 80)) != (page.port or (443 if page.scheme == "https" else 80)):
+        return ""
+    return absolute
 
 
 def _looks_like_navidrome(body: str) -> bool:
@@ -271,6 +560,22 @@ def _looks_like_formgate(body: str) -> bool:
 
 
 def _summary(found: dict) -> str:
+    if found.get("app_kind") == "json":
+        extra = found.get("extra_fields") or {}
+        session = []
+        if extra.get("formgate_header"):
+            session.append("Header " + extra["formgate_header"])
+        if extra.get("formgate_store"):
+            session.append("Speicher im Browser")
+        if not session:
+            session.append("Cookie der Anwendung")
+        return (
+            f"Skript-Anmeldung erkannt: {found['where']}. "
+            f"JSON an {found['login_path']}. "
+            f"Benutzer-Feld {found['username_field']}, Passwort-Feld {found['password_field']}. "
+            "Sitzung über " + " und ".join(session) + ". "
+            "Die Zusatzfelder formgate_ beim Speichern behalten. Erfolgs-Cookie bleibt leer."
+        )
     if found.get("app_kind") == "navidrome":
         return (
             f"Navidrome erkannt: {found['where']}. "
