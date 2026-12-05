@@ -226,7 +226,7 @@ def detect_fields():
                 draft["tls_verify"] = payload["tls_verify"]
             if payload.get("success_cookie"):
                 draft["success_cookie"] = payload["success_cookie"]
-            elif payload.get("app_kind") in ("navidrome", "json", "homarr"):
+            elif payload.get("app_kind") in ("navidrome", "json", "homarr", "authjs"):
                 draft["success_cookie"] = ""
             store().audit("form.detected", subject=g.user["subject"], ip=client_ip(), detail=draft.get("public_host", ""))
             yield '<li class="ok">Abgeschlossen. Login erkannt.</li></ol>\n'

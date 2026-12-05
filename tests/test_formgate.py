@@ -1526,6 +1526,240 @@ def test_homarr_detection_follows_the_offered_login(tmp_path):
         server.shutdown()
 
 
+def test_open_analysis_reads_fields_encoding_and_csrf(tmp_path):
+    page = '<!DOCTYPE html><html><body><div id="app"></div><script src="/assets/app.js"></script></body></html>'
+    script = """
+    async function login(user, pass) {
+      const csrf = await fetch("/api/auth/csrf").then(function (r) { return r.json(); });
+      const body = new URLSearchParams();
+      body.set("username", user);
+      body.set("password", pass);
+      body.set("csrfToken", csrf.csrfToken);
+      return fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: body});
+    }
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/assets/app.js":
+                self._send(200, script.encode(), "text/javascript")
+                return
+            if path == "/api/auth/csrf":
+                body = b'{"csrfToken":"open-csrf"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "open-csrf=open-csrf; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/app" or path == "/app/":
+                self.server.seen = self.headers.get("Cookie", "")
+                self._send(200, page.encode(), "text/html")
+                return
+            self.server.seen = self.headers.get("Cookie", "")
+            self._send(200, b"OK", "text/plain")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            self.server.content_type = self.headers.get("Content-Type", "")
+            self.server.login_cookie = self.headers.get("Cookie", "")
+            fields = parse_qs(raw.decode("utf-8"))
+            ok = (
+                urlsplit(self.path).path == "/api/login"
+                and fields.get("username") == ["ada"]
+                and fields.get("password") == [PASSWORD]
+                and fields.get("csrfToken") == ["open-csrf"]
+                and "open-csrf" in self.server.login_cookie
+            )
+            if not ok:
+                self.send_response(401)
+                self.end_headers()
+                return
+            body = b'{"ok":"yes"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "app_session=ready; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.posted = b""
+    server.seen = ""
+    server.login_cookie = ""
+    server.content_type = ""
+    port = server.server_port
+    try:
+        found = detect_login_form(f"127.0.0.1:{port}", f"http://127.0.0.1:{port}", "/app/", allow_loopback=True)
+        assert found["login_path"] == "/api/login"
+        assert found["username_field"] == "username"
+        assert found["password_field"] == "password"
+        assert found["extra_fields"]["formgate_content"] == "form"
+        assert found["extra_fields"]["formgate_csrf_url"] == "/api/auth/csrf"
+        assert found["extra_fields"]["formgate_csrf_field"] == "csrfToken"
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        app_id = data.save_app(
+            {
+                "name": "Shelf",
+                "public_host": "shelf.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": found["login_path"],
+                "username_field": found["username_field"],
+                "password_field": found["password_field"],
+                "csrf_field": "",
+                "extra_fields": found["extra_fields"],
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="shelf.test")
+        opened = client.get("/app/", base_url="http://shelf.test")
+        assert opened.status_code == 200
+        assert b"username=ada" in server.posted
+        assert b"csrfToken=open-csrf" in server.posted
+        assert server.content_type.startswith("application/x-www-form-urlencoded")
+        assert "app_session=ready" in server.seen or "ready" in server.seen
+    finally:
+        server.shutdown()
+
+
+def test_authjs_fields_are_read_from_the_application(tmp_path):
+    providers = json.dumps(
+        {"credentials": {"id": "credentials", "name": "Credentials", "type": "credentials"}}
+    ).encode()
+    page = b'<html><title>Shelf</title><script src="/assets/login.js"></script></html>'
+    script = b'function send(values){return signIn("credentials", { email, password, redirect: false });}'
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/api/auth/providers":
+                self._send(200, providers, "application/json")
+                return
+            if path == "/assets/login.js":
+                self._send(200, script, "text/javascript")
+                return
+            if path == "/api/auth/csrf":
+                body = b'{"csrfToken":"shelf-csrf"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "authjs.csrf-token=shelf-csrf|hash; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.server.seen = self.headers.get("Cookie", "")
+            self._send(200, page, "text/html")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            fields = parse_qs(raw.decode("utf-8"))
+            cookie = self.headers.get("Cookie", "")
+            ok = (
+                urlsplit(self.path).path == "/api/auth/callback/credentials"
+                and fields.get("email") == ["ada"]
+                and fields.get("password") == [PASSWORD]
+                and fields.get("csrfToken") == ["shelf-csrf"]
+                and "shelf-csrf" in cookie
+            )
+            body = b'{"url":"http://shelf.test/"}' if ok else b'{"url":"http://shelf.test/api/auth/signin?error=CredentialsSignin"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if ok:
+                self.send_header("Set-Cookie", "authjs.session-token=shelf-session; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.posted = b""
+    server.seen = ""
+    port = server.server_port
+    try:
+        found = detect_login_form(f"127.0.0.1:{port}", f"http://127.0.0.1:{port}", "/login", allow_loopback=True)
+        assert found["app_kind"] == "authjs"
+        assert found["username_field"] == "email"
+        assert found["password_field"] == "password"
+        assert found["login_path"] == "/api/auth/callback/credentials"
+        assert found["extra_fields"]["formgate_login"] == "authjs"
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        app_id = data.save_app(
+            {
+                "name": "Shelf",
+                "public_host": "shelf.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": found["login_path"],
+                "username_field": found["username_field"],
+                "password_field": found["password_field"],
+                "csrf_field": "",
+                "extra_fields": found["extra_fields"],
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="shelf.test")
+        opened = client.get("/", base_url="http://shelf.test")
+        assert opened.status_code == 200
+        assert b"email=ada" in server.posted
+        assert "shelf-session" in server.seen
+    finally:
+        server.shutdown()
+
+
 def _serve(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.hits = 0

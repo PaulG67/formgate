@@ -417,11 +417,25 @@ def _homarr_on_base(base: str, kind: str, public_host: str, allow_loopback: bool
             external = True
     if not offered and not external:
         return None
-    identity = _homarr_identity(base, root, host_header, allow_loopback, progress)
-    if not identity:
+    pages = _auth_pages(base, root, host_header, allow_loopback, progress)
+    known = any(_mentions_homarr(item) for item in pages)
+    if not known and not pages:
         return None
     if not offered:
-        raise DetectError("Homarr lässt nur die Anmeldung über den Identitätsanbieter zu. Die kann FormGate nicht ausfüllen.")
+        if known:
+            raise DetectError("Homarr lässt nur die Anmeldung über den Identitätsanbieter zu. Die kann FormGate nicht ausfüllen.")
+        return None
+    texts = [item["body"] for item in pages]
+    fields = _discover_login_fields(texts)
+    if not fields and not known:
+        if progress:
+            progress("Skripte der Anmeldung werden gelesen.")
+        texts.extend(_auth_script_texts(pages, root, host_header, allow_loopback, progress))
+        fields = _discover_login_fields(texts)
+    if not fields:
+        if not known:
+            return None
+        fields = ("name", "password")
     ordered = [item for item in ("credentials", "ldap") if item in offered]
     shared = {
         "forward_host": "public" if host_header else "upstream",
@@ -430,16 +444,19 @@ def _homarr_on_base(base: str, kind: str, public_host: str, allow_loopback: bool
         "where": page["url"],
         "cookies": [],
     }
+    kind_label = "homarr" if known else "authjs"
     if choice:
+        if choice.startswith("/"):
+            return None
         if choice not in ordered:
             raise DetectError("Diese Anmeldung wird von der Seite nicht angeboten.")
         if progress:
-            progress("Homarr erkannt. " + _HOMARR_METHODS[choice][0] + " wird eingetragen.")
-        return _homarr_profile(choice, shared)
+            progress("Anmeldung erkannt. " + _HOMARR_METHODS[choice][0] + " wird eingetragen.")
+        return _homarr_profile(choice, shared, fields[0], fields[1], kind_label)
     if len(ordered) == 1:
         if progress:
-            progress("Homarr erkannt. " + _HOMARR_METHODS[ordered[0]][0] + " wird eingetragen.")
-        return _homarr_profile(ordered[0], shared)
+            progress("Anmeldung erkannt. " + _HOMARR_METHODS[ordered[0]][0] + " wird eingetragen.")
+        return _homarr_profile(ordered[0], shared, fields[0], fields[1], kind_label)
     labels = ", ".join(_HOMARR_METHODS[item][0] for item in ordered)
     if progress:
         progress("Mehrere Anmeldungen gefunden: " + labels + ".")
@@ -450,9 +467,20 @@ def _homarr_on_base(base: str, kind: str, public_host: str, allow_loopback: bool
     }
 
 
-def _homarr_identity(base: str, root, host_header: str, allow_loopback: bool, progress):
+def _mentions_homarr(page: dict) -> bool:
+    if "homarr" in (page.get("body") or "").lower():
+        return True
+    return any("homarr" in name.lower() for name in page.get("cookies") or [])
+
+
+def _auth_pages(base: str, root, host_header: str, allow_loopback: bool, progress) -> list:
     verify = root.scheme == "https"
-    for path in ("/", "/auth/login", "/api/auth/csrf"):
+    pages = []
+    seen = set()
+    for path in ("/", "/auth/login", "/login", "/signin", "/api/auth/signin", "/api/auth/csrf"):
+        if path in seen:
+            continue
+        seen.add(path)
         page = _read(
             base.rstrip("/") + path,
             verify=verify,
@@ -460,23 +488,109 @@ def _homarr_identity(base: str, root, host_header: str, allow_loopback: bool, pr
             allow_loopback=allow_loopback,
             progress=progress,
         )
-        if not page:
+        if page:
+            pages.append(page)
+    return pages
+
+
+def _auth_script_texts(pages: list, root, host_header: str, allow_loopback: bool, progress) -> list[str]:
+    verify = root.scheme == "https"
+    urls = []
+    for page in pages:
+        reader = _Scripts()
+        reader.feed(page.get("body") or "")
+        reader.close()
+        for src in reader.srcs:
+            absolute = _same_host_script(page.get("url") or "", src)
+            if absolute and absolute not in urls:
+                urls.append(absolute)
+    texts = []
+    for script_url in urls[:8]:
+        if progress:
+            progress(f"Skript {urlsplit(script_url).path or script_url} wird gelesen.")
+        try:
+            loaded = _read(
+                script_url,
+                verify=verify,
+                host_header=host_header,
+                allow_loopback=allow_loopback,
+                limit=3_000_000,
+                progress=progress,
+            )
+        except _Unreachable:
             continue
-        if "homarr" in page["body"].lower() or any("homarr" in name.lower() for name in page["cookies"]):
-            return page
+        if loaded:
+            texts.append(loaded["body"])
+    return texts
+
+
+def _discover_login_fields(texts: list[str]) -> tuple[str, str] | None:
+    for text in texts:
+        parsed = parse_login_form(text)
+        if parsed:
+            return parsed["username_field"], parsed["password_field"]
+    for text in texts:
+        found = _fields_from_signin(text)
+        if found:
+            return found
     return None
 
 
-def _homarr_profile(provider: str, shared: dict) -> dict:
+def _fields_from_signin(text: str) -> tuple[str, str] | None:
+    for match in _SIGNIN_CALL_RE.finditer(text or ""):
+        found = _pair_from_signin_body(match.group(1))
+        if found:
+            return found
+    for match in _PASS_KEY_RE.finditer(text or ""):
+        start = max(0, match.start() - 180)
+        end = min(len(text), match.end() + 180)
+        found = _pair_from_keys(text[start:end])
+        if found:
+            return found
+    return None
+
+
+def _pair_from_signin_body(text: str) -> tuple[str, str] | None:
+    found = _pair_from_keys(text)
+    if found:
+        return found
+    names = re.findall(r"(?<![\w.])([A-Za-z_][A-Za-z0-9_]{0,40})", text or "")
+    users = [item for item in names if item.lower() in ("username", "user", "email", "login", "mail", "account", "name")]
+    passwords = [item for item in names if item.lower() in ("password", "passwd", "pass", "pwd")]
+    if not users or not passwords:
+        return None
+    username = max(users, key=_user_rank)
+    password = max(passwords, key=lambda name: _hint_rank(name, ("password", "passwd", "pass", "pwd")))
+    if not _named(username) or not _named(password):
+        return None
+    return username, password
+
+
+def _pair_from_keys(text: str) -> tuple[str, str] | None:
+    keys = [item.group(1) for item in _USER_KEY_RE.finditer(text)]
+    passwords = [item.group(1) for item in _PASS_KEY_RE.finditer(text)]
+    if not keys or not passwords:
+        return None
+    username = max(keys, key=_user_rank)
+    password = max(passwords, key=lambda name: _hint_rank(name, ("password", "passwd", "pass", "pwd")))
+    if not _named(username) or not _named(password):
+        return None
+    return username, password
+
+
+def _homarr_profile(provider: str, shared: dict, username: str = "name", password: str = "password", kind_label: str = "homarr") -> dict:
     path = "/api/auth/callback/" + provider
     return {
         "login_path": path,
-        "username_field": "name",
-        "password_field": "password",
+        "username_field": username,
+        "password_field": password,
         "csrf_field": "",
-        "extra_fields": {"formgate_login": "homarr", "formgate_provider": provider},
+        "extra_fields": {
+            "formgate_login": "homarr" if kind_label == "homarr" else "authjs",
+            "formgate_provider": provider,
+        },
         "success_cookie": "",
-        "app_kind": "homarr",
+        "app_kind": "homarr" if kind_label == "homarr" else "authjs",
         "action": path,
         **shared,
     }
@@ -549,7 +663,7 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
         }
         if progress and page.get("url"):
             progress(f"Antwort von {page['url']}.")
-        if parsed:
+        if parsed and not _form_action_is_empty(parsed):
             if progress:
                 progress("HTML-Formular mit Benutzer und Passwort erkannt.")
             return {
@@ -576,6 +690,8 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
                 **shared,
                 "cookies": [],
             }
+        if parsed and progress:
+            progress("Das Formular schickt selbst nichts. Die Anmeldung wird im Skript gesucht.")
         scripted = _script_login_on_page(
             page,
             verify=verify and root.scheme == "https",
@@ -596,6 +712,19 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
                 "app_kind": "json",
                 **shared,
                 "cookies": [],
+            }
+        if parsed:
+            if progress:
+                progress("HTML-Formular mit Benutzer und Passwort erkannt.")
+            return {
+                "login_path": final.path or path,
+                "username_field": parsed["username_field"],
+                "password_field": parsed["password_field"],
+                "csrf_field": parsed["csrf_field"],
+                "extra_fields": parsed["extra_fields"],
+                "action": parsed["action"],
+                "app_kind": "form",
+                **shared,
             }
     if tried and unreachable == tried:
         raise _Unreachable()
@@ -647,7 +776,11 @@ def _cookie_names(response: httpx.Response) -> list[str]:
 
 
 _PATH_RE = re.compile(r"""['"`](/(?:[^'"`\s?#]{1,120}))['"`]""")
-_USER_KEY_RE = re.compile(r"""['"]?(username|user|email|login|mail|account)['"]?\s*:""")
+_USER_KEY_RE = re.compile(r"""['"]?(username|user|email|login|mail|account|name)['"]?\s*:""")
+_QUOTED_USER_RE = re.compile(r"""['"](username|user|email|login|mail|account|name)['"]""")
+_QUOTED_PASS_RE = re.compile(r"""['"](password|passwd|pass|pwd)['"]""")
+_SIGNIN_CALL_RE = re.compile(r"""signIn\(\s*['"][A-Za-z0-9_-]+['"]\s*,\s*\{([^{}]{0,600})\}""", re.I)
+_IMPORT_RE = re.compile(r"""(?:import\s*\(\s*|from\s*)['"](\.?\.?/[^'"]{1,160})['"]""")
 _PASS_KEY_RE = re.compile(r"""['"]?(password|passwd|pass|pwd)['"]?\s*:""")
 _STORE_RE = re.compile(
     r"""localStorage\.setItem\(\s*(['"])([^'"]+)\1\s*,\s*(?:([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)|(['"])([^'"]*)\5)"""
@@ -665,9 +798,15 @@ class _Scripts(HTMLParser):
         self._capture = False
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() != "script":
-            return
         names = {key.lower(): value or "" for key, value in attrs}
+        kind = tag.lower()
+        if kind == "link" and "modulepreload" in names.get("rel", "").lower():
+            href = names.get("href", "").strip()
+            if href:
+                self.srcs.append(href)
+            return
+        if kind != "script":
+            return
         src = names.get("src", "").strip()
         if src:
             self.srcs.append(src)
@@ -696,18 +835,29 @@ def parse_script_login(text: str) -> dict | None:
         window = text[start:end]
         if not _window_is_login(window):
             continue
-        users = [item.group(1) for item in _USER_KEY_RE.finditer(window)]
-        passwords = [item.group(1) for item in _PASS_KEY_RE.finditer(window)]
+        users = [item.group(1) for item in _USER_KEY_RE.finditer(window)] or [
+            item.group(1) for item in _QUOTED_USER_RE.finditer(window)
+        ]
+        passwords = [item.group(1) for item in _PASS_KEY_RE.finditer(window)] or [
+            item.group(1) for item in _QUOTED_PASS_RE.finditer(window)
+        ]
         if not users or not passwords:
             continue
-        username = max(users, key=lambda name: _hint_rank(name, ("username", "email", "user", "mail", "account", "login")))
+        username = max(users, key=_user_rank)
         password = max(passwords, key=lambda name: _hint_rank(name, ("password", "passwd", "pass", "pwd")))
         store = _storage_pairs(window)
         token_field = _token_field(store)
         header, prefix = _auth_header(text, match.start())
-        score = _path_score(path) + (4 if "json.stringify" in window.lower() else 0) + (3 if "fetch(" in window.lower() else 0)
+        low = window.lower()
+        score = _path_score(path) + (4 if "json.stringify" in low else 0) + (3 if "fetch(" in low else 0)
+        if "csrf" in path.lower() and not any(word in path.lower() for word in ("login", "signin", "callback")):
+            score -= 6
         if header:
             score += 2
+        content = ""
+        if ("application/x-www-form-urlencoded" in low or "urlsearchparams" in low) and "json.stringify" not in low:
+            content = "form"
+        csrf_url, csrf_field = _csrf_prefetch(window)
         found = {
             "login_path": path,
             "username_field": username,
@@ -716,13 +866,15 @@ def parse_script_login(text: str) -> dict | None:
             "header": header,
             "prefix": prefix,
             "store": store,
+            "content": content,
+            "csrf_url": csrf_url,
+            "csrf_field": csrf_field,
             "score": score,
         }
         if best is None or found["score"] > best["score"]:
             best = found
     if not best:
         return None
-    best.pop("score", None)
     return best
 
 
@@ -745,7 +897,13 @@ def _script_login_on_page(page: dict, *, verify: bool, host_header: str, allow_l
     if progress:
         progress("Skripte der Seite werden gelesen.")
     urls.sort(key=_script_rank, reverse=True)
-    for script_url in urls[:6]:
+    pending = list(urls[:12])
+    seen = set(pending)
+    best = None
+    reads = 0
+    while pending and reads < 16:
+        script_url = pending.pop(0)
+        reads += 1
         if progress:
             progress(f"Skript {urlsplit(script_url).path or script_url} wird gelesen.")
         try:
@@ -761,9 +919,17 @@ def _script_login_on_page(page: dict, *, verify: bool, host_header: str, allow_l
         if not loaded:
             continue
         found = parse_script_login(loaded["body"])
-        if found:
-            return _json_extra(found)
-    return None
+        if found and (best is None or found.get("score", 0) > best.get("score", 0)):
+            best = found
+        if reads <= 4:
+            for extra in _import_urls(script_url, loaded["body"]):
+                if extra not in seen:
+                    seen.add(extra)
+                    pending.append(extra)
+    if not best:
+        return None
+    best.pop("score", None)
+    return _json_extra(best)
 
 
 def _json_extra(found: dict) -> dict:
@@ -776,6 +942,11 @@ def _json_extra(found: dict) -> dict:
             extra["formgate_prefix"] = found["prefix"]
     if found.get("store"):
         extra["formgate_store"] = json.dumps(found["store"], ensure_ascii=False, separators=(",", ":"))
+    if found.get("content") == "form":
+        extra["formgate_content"] = "form"
+    if found.get("csrf_url") and found.get("csrf_field") and _named(found["csrf_field"]):
+        extra["formgate_csrf_url"] = found["csrf_url"]
+        extra["formgate_csrf_field"] = found["csrf_field"]
     return {
         "login_path": found["login_path"],
         "username_field": found["username_field"],
@@ -790,8 +961,10 @@ def _best_script(texts: list[str]) -> dict | None:
         found = parse_script_login(text)
         if not found:
             continue
-        if best is None:
+        if best is None or found.get("score", 0) > best.get("score", 0):
             best = found
+    if best:
+        best.pop("score", None)
     return best
 
 
@@ -808,7 +981,9 @@ def _plain_login_path(path: str) -> str:
 
 
 def _window_is_login(window: str) -> bool:
-    if not _USER_KEY_RE.search(window) or not _PASS_KEY_RE.search(window):
+    has_user = _USER_KEY_RE.search(window) or _QUOTED_USER_RE.search(window)
+    has_pass = _PASS_KEY_RE.search(window) or _QUOTED_PASS_RE.search(window)
+    if not has_user or not has_pass:
         return False
     low = window.lower()
     return "json.stringify" in low or "fetch(" in low or "xmlhttprequest" in low or "axios" in low or ("post" in low and "method" in low)
@@ -882,6 +1057,46 @@ def _path_score(path: str) -> int:
     return score
 
 
+def _form_action_is_empty(parsed: dict) -> bool:
+    action = (parsed.get("action") or "").strip()
+    if not action or action.startswith("#") or action.lower().startswith("javascript:"):
+        return True
+    return False
+
+
+def _import_urls(script_url: str, text: str) -> list[str]:
+    found = []
+    for match in _IMPORT_RE.finditer(text or ""):
+        absolute = _same_host_script(script_url, match.group(1))
+        if absolute and absolute not in found:
+            found.append(absolute)
+        if len(found) >= 8:
+            break
+    return found
+
+
+def _csrf_prefetch(window: str) -> tuple[str, str]:
+    field = ""
+    for match in re.finditer(r"""['"]?(csrfToken|csrf_token|_csrf)['"]?\s*:|['"](csrfToken|csrf_token|_csrf)['"]""", window or ""):
+        field = match.group(1) or match.group(2)
+        break
+    if not field or not _named(field):
+        return "", ""
+    for match in re.finditer(r"""['"`](/(?:[^'"`\s?#]{1,100}))['"`]""", window or ""):
+        path = match.group(1).split("?", 1)[0].split("#", 1)[0]
+        if "csrf" not in path.lower() or not path.startswith("/") or ".." in path.split("/") or len(path) > 120:
+            continue
+        return path, field
+    return "", ""
+
+
+def _user_rank(name: str) -> int:
+    low = (name or "").lower()
+    if low == "name":
+        return 1
+    return _hint_rank(low, ("username", "email", "user", "mail", "account", "login")) + 3
+
+
 def _hint_rank(name: str, hints: tuple[str, ...]) -> int:
     low = name.lower()
     return sum(2 if hint == low else 0 for hint in hints)
@@ -950,9 +1165,18 @@ def _summary(found: dict) -> str:
             session.append("Cookie der Anwendung")
         return (
             f"Skript-Anmeldung erkannt: {found['where']}. "
-            f"JSON an {found['login_path']}. "
+            f"{'Formularwerte' if (found.get('extra_fields') or {}).get('formgate_content') == 'form' else 'JSON'} an {found['login_path']}. "
             f"Benutzer-Feld {found['username_field']}, Passwort-Feld {found['password_field']}. "
-            "Sitzung über " + " und ".join(session) + ". "
+            + (f"CSRF kommt von {extra['formgate_csrf_url']}. " if extra.get("formgate_csrf_url") else "")
+            + "Sitzung über " + " und ".join(session) + ". "
+            "Die Zusatzfelder formgate_ beim Speichern behalten. Erfolgs-Cookie bleibt leer."
+        )
+    if found.get("app_kind") == "authjs":
+        return (
+            f"Anmeldung aus der Anwendung gelesen: {found['where']}. "
+            f"Schnittstelle {found['login_path']}. "
+            f"Benutzer-Feld {found['username_field']}, Passwort-Feld {found['password_field']}. "
+            "FormGate holt das CSRF-Cookie, das diese Anmeldung verlangt, und schickt es mit. "
             "Die Zusatzfelder formgate_ beim Speichern behalten. Erfolgs-Cookie bleibt leer."
         )
     if found.get("app_kind") == "homarr":

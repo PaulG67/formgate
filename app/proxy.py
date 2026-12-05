@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import threading
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -373,8 +374,30 @@ def _json_login(app_row: dict, username: str, password: str) -> list:
     as_form = str(profile.get("formgate_content") or "") == "form"
     if as_form:
         posted = {key: _form_value(value) for key, value in payload.items()}
+    csrf_path = str(profile.get("formgate_csrf_url") or "")
+    csrf_field = str(profile.get("formgate_csrf_field") or "")
     try:
         with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
+            if csrf_path:
+                if (
+                    not csrf_path.startswith("/")
+                    or urlsplit(csrf_path).scheme
+                    or urlsplit(csrf_path).netloc
+                    or ".." in csrf_path.split("/")
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", csrf_field)
+                ):
+                    raise LoginError("login-failed")
+                csrf_response = client.get(upstream + csrf_path, headers={"Accept": "application/json"})
+                if csrf_response.status_code != 200:
+                    raise LoginError("login-failed")
+                try:
+                    csrf_body = csrf_response.json()
+                except ValueError:
+                    csrf_body = None
+                token = csrf_body.get(csrf_field) if isinstance(csrf_body, dict) else None
+                if not isinstance(token, str) or not token or len(token) > 500 or any(ch in token for ch in "\r\n"):
+                    raise LoginError("login-failed")
+                posted[csrf_field] = token
             response = client.post(
                 upstream + login_path,
                 data=posted if as_form else None,
@@ -611,7 +634,7 @@ def _plex_login(app_row: dict, username: str, password: str) -> list:
 
 def _is_homarr(app_row: dict) -> bool:
     extra = app_row.get("extra_fields") or {}
-    return isinstance(extra, dict) and extra.get("formgate_login") == "homarr"
+    return isinstance(extra, dict) and extra.get("formgate_login") in ("homarr", "authjs")
 
 
 def _homarr_login(app_row: dict, username: str, password: str) -> list:
@@ -635,12 +658,14 @@ def _homarr_login(app_row: dict, username: str, password: str) -> list:
                 token = ""
             if not isinstance(token, str) or not token or len(token) > 500 or any(ch in token for ch in "\r\n&="):
                 raise LoginError("login-failed")
+            user_field = app_row.get("username_field") or "name"
+            pass_field = app_row.get("password_field") or "password"
             response = client.post(
                 upstream + "/api/auth/callback/" + provider,
                 data={
+                    user_field: username,
+                    pass_field: password,
                     "csrfToken": token,
-                    "name": username,
-                    "password": password,
                     "callbackUrl": "/",
                     "json": "true",
                 },
