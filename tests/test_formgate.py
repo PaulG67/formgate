@@ -1,6 +1,7 @@
 import base64
 import gzip
 import json
+import re
 import threading
 import time
 from base64 import urlsafe_b64encode
@@ -15,6 +16,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from app.crypto import decrypt, encrypt
 from app.factory import create_app
+from app.formdetect import detect_login_form
 from app.forms import FIELD_NAME
 from app.htmlform import hidden_inputs
 from app.logins import LOGIN_PRESETS, preset_by_id
@@ -1228,6 +1230,116 @@ def test_unraid_templates_narrow_the_known_logins(tmp_path, monkeypatch):
     monkeypatch.setenv("UNRAID_TEMPLATES", "/var/run/docker.sock")
     with pytest.raises(UnraidError):
         templates_dir()
+
+
+def test_grimmory_login_is_detected_and_replayed(tmp_path):
+    settings = b'{"oidcEnabled":false,"remoteAuthEnabled":false,"oidcForceOnlyMode":false}'
+    health = b'{"data":{"status":"UP","version":"v3.5.1"},"message":"Pong","status":200}'
+    page = b"<html><body><app-root></app-root></body></html>"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/api/v1/public-settings"):
+                self._send(200, settings, "application/json")
+                return
+            if self.path.startswith("/api/v1/healthcheck"):
+                self._send(200, health, "application/json")
+                return
+            self.server.auth = self.headers.get("Authorization", "")
+            if self.server.auth == "Bearer grimmory-access-token-123":
+                self._send(200, page, "text/html")
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            if self.path.startswith("/api/v1/auth/login"):
+                data = json.loads(raw.decode("utf-8"))
+                if data.get("username") == "ada" and data.get("password") == PASSWORD:
+                    body = json.dumps(
+                        {
+                            "accessToken": "grimmory-access-token-123",
+                            "refreshToken": "grimmory-refresh-token-123",
+                            "isDefaultPassword": False,
+                            "expires": 3600,
+                        }
+                    ).encode()
+                    self._send(200, body, "application/json")
+                    return
+            self.send_response(401)
+            self.end_headers()
+
+        def _send(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.posted = b""
+    server.auth = ""
+    port = server.server_port
+    try:
+        found = detect_login_form(
+            f"127.0.0.1:{port}",
+            f"http://127.0.0.1:{port}",
+            "/login",
+            allow_loopback=True,
+        )
+        assert found["login_path"] == "/api/v1/auth/login"
+        assert found["username_field"] == "username"
+        assert found["extra_fields"]["formgate_token"] == "accessToken"
+        assert "accessToken_Internal" in found["extra_fields"]["formgate_store"]
+        assert "refreshToken_Internal" in found["extra_fields"]["formgate_store"]
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        app_id = data.save_app(
+            {
+                "name": "Grimmory",
+                "public_host": "books.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": found["login_path"],
+                "username_field": found["username_field"],
+                "password_field": found["password_field"],
+                "csrf_field": "",
+                "extra_fields": found["extra_fields"],
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="books.test")
+        opened = client.get("/", base_url="http://books.test")
+        assert opened.status_code == 200
+        body = opened.get_data(as_text=True)
+        stored = " ".join(base64.b64decode(item).decode() for item in re.findall(r'atob\("([^"]+)"\)', body))
+        assert "accessToken_Internal" in stored
+        assert "grimmory-access-token-123" in stored
+        assert "refreshToken_Internal" in stored
+        assert server.auth == "Bearer grimmory-access-token-123"
+        posted = json.loads(server.posted.decode("utf-8"))
+        assert posted == {"username": "ada", "password": PASSWORD}
+    finally:
+        server.shutdown()
 
 
 def _serve(handler):

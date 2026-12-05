@@ -121,6 +121,14 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
         if seerr:
             found = seerr
             break
+        try:
+            grimmory = _grimmory_on_base(base, kind, host, allow, report)
+        except _Unreachable:
+            report(f"{base} ist nicht erreichbar.")
+            continue
+        if grimmory:
+            found = grimmory
+            break
         for path in paths:
             try:
                 found = _fetch_form(base, path, host, kind, allow_loopback=allow, progress=report)
@@ -289,6 +297,77 @@ def _seerr_profile(method: str, settings: dict, shared: dict) -> dict:
         }
     profile.update(shared)
     return profile
+
+
+def _grimmory_on_base(base: str, kind: str, public_host: str, allow_loopback: bool, progress):
+    root = urlsplit(base)
+    if not host_is_safe(root.hostname or "", allow_loopback=allow_loopback):
+        return None
+    host_header = public_host if kind == "upstream" else ""
+    settings_page = _read(
+        base.rstrip("/") + "/api/v1/public-settings",
+        verify=root.scheme == "https",
+        host_header=host_header,
+        allow_loopback=allow_loopback,
+        progress=progress,
+    )
+    if not settings_page:
+        return None
+    try:
+        settings = json.loads(settings_page["body"])
+    except ValueError:
+        return None
+    if not isinstance(settings, dict) or "oidcEnabled" not in settings or "remoteAuthEnabled" not in settings:
+        return None
+    health_page = _read(
+        base.rstrip("/") + "/api/v1/healthcheck",
+        verify=root.scheme == "https",
+        host_header=host_header,
+        allow_loopback=allow_loopback,
+        progress=progress,
+    )
+    if not health_page:
+        return None
+    try:
+        health = json.loads(health_page["body"])
+    except ValueError:
+        return None
+    data = health.get("data") if isinstance(health, dict) else None
+    if not isinstance(data, dict) or data.get("status") != "UP":
+        return None
+    if settings.get("oidcForceOnlyMode") is True:
+        raise DetectError("Grimmory lässt nur die Anmeldung über den Identitätsanbieter zu. Die kann FormGate nicht ausfüllen.")
+    if progress:
+        progress("Grimmory erkannt. Benutzername und Passwort werden eingetragen.")
+    store = json.dumps(
+        [
+            ["accessToken_Internal", "accessToken"],
+            ["refreshToken_Internal", "refreshToken"],
+            ["authenticationIsDefaultPassword_Internal", "isDefaultPassword"],
+        ],
+        separators=(",", ":"),
+    )
+    return {
+        "login_path": "/api/v1/auth/login",
+        "username_field": "username",
+        "password_field": "password",
+        "csrf_field": "",
+        "extra_fields": {
+            "formgate_login": "json",
+            "formgate_token": "accessToken",
+            "formgate_header": "Authorization",
+            "formgate_prefix": "Bearer",
+            "formgate_store": store,
+        },
+        "success_cookie": "",
+        "app_kind": "json",
+        "action": "/api/v1/auth/login",
+        "forward_host": "public" if host_header else "upstream",
+        "tls_verify": bool(kind == "upstream" and root.scheme == "https"),
+        "tls_checked": kind == "upstream",
+        "where": settings_page["url"],
+        "cookies": [],
+    }
 
 
 def _bases(host: str, upstream: str) -> list[tuple[str, str]]:
