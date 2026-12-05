@@ -18,6 +18,7 @@ from app.factory import create_app
 from app.forms import FIELD_NAME
 from app.htmlform import hidden_inputs
 from app.logins import LOGIN_PRESETS, preset_by_id
+from app.unraid import UnraidError, scan_templates, templates_dir
 from app.oidc import OidcError, decode_id_token
 from app.proxy import _rewrite_location
 from app.security import SESSION_COOKIE, host_is_safe, safe_next
@@ -1165,6 +1166,68 @@ def test_jellyfin_preset_sends_the_media_browser_header(tmp_path):
         assert 'Token="jelly-token-value-123456"' in server.auth
     finally:
         server.shutdown()
+
+
+def _template(folder, filename, name, image, secret=""):
+    secret_xml = f"<Config Name=\"Password\">{secret}</Config>" if secret else ""
+    (folder / filename).write_text(
+        f"<?xml version=\"1.0\"?><Container><Name>{name}</Name><Repository>{image}</Repository>{secret_xml}</Container>",
+        encoding="utf-8",
+    )
+
+
+def test_unraid_templates_narrow_the_known_logins(tmp_path, monkeypatch):
+    folder = tmp_path / "templates"
+    folder.mkdir()
+    _template(folder, "sonarr.xml", "sonarr", "lscr.io/linuxserver/sonarr:latest", "s3cret-template-pass")
+    _template(folder, "seerr.xml", "jellyseerr", "ghcr.io/fallenbagel/jellyseerr:latest")
+    _template(folder, "jellyfin.xml", "jellyfin", "lscr.io/linuxserver/jellyfin:latest")
+    _template(folder, "formgate.xml", "formgate", "ghcr.io/paulg67/formgate:latest")
+    _template(folder, "custom.xml", "notes", "ghcr.io/example/customapp:latest")
+    (folder / "odd.xml").write_text("<!DOCTYPE foo [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><Container><Name>&x;</Name></Container>", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(tmp_path / "config"))
+    found = scan_templates(folder)
+    dumped = json.dumps(found)
+    assert "s3cret-template-pass" not in dumped
+    assert "passwd" not in dumped
+    assert "formgate" not in dumped
+    names = {item["name"] for item in found["found"]}
+    assert names == {"sonarr", "jellyseerr", "jellyfin"}
+    assert "sonarr" in found["ids"]
+    assert "jellyfin" in found["ids"]
+    assert "seerr-plex" in found["ids"] and "seerr-local" in found["ids"]
+    assert "navidrome" not in found["ids"]
+    assert found["unknown"] == [{"name": "notes", "image": "ghcr.io/example/customapp:latest"}]
+    monkeypatch.setenv("UNRAID_TEMPLATES", str(folder))
+    app = create_app(tmp_path / "appdata", allow_loopback=True, testing=True, trust_proxy=False)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_client_secret(SECRET)
+    data.set_setting("admin_host", "admin.test")
+    data.set_admin_subjects(["user-1"])
+    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+    client = app.test_client()
+    client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+    scanned = client.post("/settings/unraid", data={"csrf": session["csrf"]}, base_url="http://admin.test")
+    assert scanned.status_code == 302
+    page = client.get("/apps/new", base_url="http://admin.test")
+    text = page.get_data(as_text=True)
+    assert 'value="sonarr"' in text
+    assert 'value="jellyfin"' in text
+    assert 'value="seerr-plex"' in text
+    assert 'value="navidrome"' not in text
+    settings = client.get("/settings", base_url="http://admin.test")
+    settings_text = settings.get_data(as_text=True)
+    assert "sonarr: Sonarr" in settings_text
+    assert "s3cret-template-pass" not in settings_text
+    cleared = client.post("/settings/unraid", data={"csrf": session["csrf"], "reset": "1"}, base_url="http://admin.test")
+    assert cleared.status_code == 302
+    restored = client.get("/apps/new", base_url="http://admin.test")
+    assert 'value="navidrome"' in restored.get_data(as_text=True)
+    monkeypatch.setenv("UNRAID_TEMPLATES", "/var/run/docker.sock")
+    with pytest.raises(UnraidError):
+        templates_dir()
 
 
 def _serve(handler):

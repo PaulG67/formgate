@@ -34,6 +34,31 @@
   </form>
   <aside>
     <article class="card">
+      <h2>Installierte Anwendungen</h2>
+      <p>FormGate liest die Unraid-Vorlagen auf diesem Server, nur Name und Image. Die Liste <strong>Bekannte Anmeldung</strong> zeigt danach diese Anwendungen. Zugangsdaten in den Vorlagen werden nicht gelesen.</p>
+      <form method="post" action="{{ url_for('scan_unraid') }}">
+        <input type="hidden" name="csrf" value="{{ me.csrf }}">
+        <button type="submit">Installierte Anwendungen lesen</button>
+        {% if unraid.active %}
+        <button type="submit" name="reset" value="1">Gesamte Liste zeigen</button>
+        {% endif %}
+      </form>
+      {% if unraid.found %}
+      <ul>
+        {% for item in unraid.found %}
+        <li>{{ item.name }}: {{ item.labels | join(', ') }}</li>
+        {% endfor %}
+      </ul>
+      {% elif unraid.active %}
+      <p class="help">Keine bekannte Anmeldung in den Vorlagen. Die volle Liste bleibt stehen.</p>
+      {% else %}
+      <p class="help">Noch nicht gelesen. Dafür in der Containervorlage den Pfad auf die Unraid-Vorlagen setzen.</p>
+      {% endif %}
+      {% if unraid.unknown %}
+      <p class="help">Ohne bekannte Anmeldung: {% for item in unraid.unknown %}{{ item.name }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+      {% endif %}
+    </article>
+    <article class="card">
       <h2>Callbacks in Pocket ID</h2>
       <p>Jede Adresse braucht genau diese URL. Sonst kommt die Anmeldung nicht zurück. Anwendungen über Zoraxy stehen mit https, diese Oberfläche mit dem Schema aus der Adresszeile.</p>
       <ul class="codes">

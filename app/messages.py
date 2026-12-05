@@ -20,6 +20,8 @@ NOTICES = {
 AUDIT_LABELS = {
     "setup.saved": "Einrichtung gespeichert",
     "settings.saved": "Einstellungen gespeichert",
+    "unraid.scanned": "Unraid-Anwendungen gelesen",
+    "unraid.cleared": "Anmeldungsliste vollständig",
     "oidc.login": "Anmeldung",
     "oidc.denied": "Anmeldung abgelehnt",
     "session.logout": "Abmeldung",

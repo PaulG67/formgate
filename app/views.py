@@ -11,6 +11,7 @@ from markupsafe import escape
 
 from app.formdetect import DetectError, detect_login_form
 from app.logins import LOGIN_PRESETS, preset_by_id, preset_form
+from app.unraid import UnraidError, scan_templates, templates_dir
 from app.forms import clean_app, cookie_domain, groups_from_text, session_hours
 from app.messages import AUDIT_LABELS, NOTICES
 from app.oidc import (
@@ -51,10 +52,11 @@ def register(app):
     app.add_url_rule("/apps/<int:app_id>/credentials", "credentials", credentials, methods=["GET", "POST"])
     app.add_url_rule("/help", "help", help_page)
     app.add_url_rule("/settings", "settings", settings, methods=["GET", "POST"])
+    app.add_url_rule("/settings/unraid", "scan_unraid", scan_unraid, methods=["POST"])
 
     @app.context_processor
     def known_logins():
-        return {"login_presets": LOGIN_PRESETS}
+        return {"login_presets": LOGIN_PRESETS, "unraid_preset_ids": _unraid_ids()}
     app.add_url_rule("/audit", "audit", audit)
     app.add_url_rule("/sessions", "sessions", sessions)
     app.add_url_rule("/sessions/<session_id>/revoke", "revoke_session", revoke_session, methods=["POST"])
@@ -371,7 +373,7 @@ def settings():
         return denied
     data = store()
     if request.method == "GET":
-        return render_template("settings.html", error="", callbacks=_callbacks(), values=_settings_values(data))
+        return render_template("settings.html", error="", callbacks=_callbacks(), values=_settings_values(data), unraid=_unraid_view())
     if not _csrf():
         abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
     if not _paced("admin", 20, 600):
@@ -390,10 +392,62 @@ def settings():
                 "admin_groups": request.form.get("admin_groups", ""),
             }
         )
-        return render_template("settings.html", error=str(exc), callbacks=_callbacks(), values=values), 400
+        return render_template("settings.html", error=str(exc), callbacks=_callbacks(), values=values, unraid=_unraid_view()), 400
     current_app.extensions["discovery"].clear()
     data.audit("settings.saved", subject=g.user["subject"], ip=client_ip())
     return redirect(url_for("settings", m="saved"))
+
+
+def scan_unraid():
+    denied = _need_admin()
+    if denied:
+        return denied
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("admin", 10, 600):
+        return _too_many()
+    if request.form.get("reset") == "1":
+        store().set_setting("unraid_scan", "")
+        store().audit("unraid.cleared", subject=g.user["subject"], ip=client_ip())
+        return redirect(url_for("settings"))
+    try:
+        result = scan_templates(templates_dir())
+    except UnraidError as exc:
+        return render_template(
+            "settings.html",
+            error=str(exc),
+            callbacks=_callbacks(),
+            values=_settings_values(store()),
+            unraid=_unraid_view(),
+        ), 400
+    store().set_setting("unraid_scan", json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    store().audit("unraid.scanned", subject=g.user["subject"], ip=client_ip(), detail=str(len(result["ids"])))
+    return redirect(url_for("settings"))
+
+
+def _unraid_ids() -> list[str]:
+    data = _unraid_stored()
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list):
+        return []
+    return [item for item in ids if isinstance(item, str)]
+
+
+def _unraid_view() -> dict:
+    data = _unraid_stored()
+    found = data.get("found") if isinstance(data.get("found"), list) else []
+    unknown = data.get("unknown") if isinstance(data.get("unknown"), list) else []
+    return {"found": found[:40], "unknown": unknown[:40], "active": "ids" in data}
+
+
+def _unraid_stored() -> dict:
+    raw = ""
+    try:
+        raw = store().get_setting("unraid_scan", "")
+        data = json.loads(raw) if raw else {}
+    except (ValueError, TypeError, RuntimeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def audit():

@@ -303,6 +303,52 @@ LOGIN_PRESETS = [
 ]
 
 
+PRESET_MARKS = {
+    "navidrome": ("navidrome",),
+    "jellyfin": ("jellyfin",),
+    "emby": ("emby",),
+    "seerr-plex": ("seerr", "overseerr", "jellyseerr"),
+    "seerr-local": ("seerr", "overseerr", "jellyseerr"),
+    "seerr-jellyfin": ("seerr", "overseerr", "jellyseerr"),
+    "seerr-emby": ("seerr", "overseerr", "jellyseerr"),
+    "audiobookshelf": ("audiobookshelf",),
+    "kavita": ("kavita",),
+    "komga": ("komga",),
+    "tautulli": ("tautulli",),
+    "ombi": ("ombi",),
+    "sonarr": ("sonarr",),
+    "radarr": ("radarr",),
+    "lidarr": ("lidarr",),
+    "readarr": ("readarr",),
+    "whisparr": ("whisparr",),
+    "prowlarr": ("prowlarr",),
+    "bazarr": ("bazarr",),
+    "qbittorrent": ("qbittorrent",),
+    "nextcloud": ("nextcloud",),
+    "owncloud": ("owncloud",),
+    "seafile": ("seafile",),
+    "filebrowser": ("filebrowser",),
+    "immich": ("immich",),
+    "gitea": ("gitea",),
+    "forgejo": ("forgejo",),
+    "gogs": ("gogs",),
+    "portainer": ("portainer",),
+    "grafana": ("grafana",),
+    "nginx-proxy-manager": ("nginx-proxy-manager",),
+    "adguard-home": ("adguardhome", "adguard-home"),
+    "pocketbase": ("pocketbase",),
+    "paperless": ("paperless",),
+    "calibre-web": ("calibre-web",),
+    "bookstack": ("bookstack",),
+    "linkding": ("linkding",),
+    "wallabag": ("wallabag",),
+    "mealie": ("mealie",),
+    "grocy": ("grocy",),
+    "firefly": ("firefly-iii", "fireflyiii"),
+    "lemmy": ("lemmy",),
+}
+
+
 def preset_by_id(value: str):
     key = (value or "").strip()
     if not key:

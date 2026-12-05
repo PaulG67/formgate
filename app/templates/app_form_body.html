@@ -69,13 +69,14 @@
         <select name="login_preset">
           <option value="" {% if not picked.id %}selected{% endif %}>Keine Vorlage</option>
           {% set ns = namespace(group='') %}
-          {% for item in login_presets %}
+          {% for item in login_presets if not unraid_preset_ids or item.id in unraid_preset_ids or item.id == picked.id %}
           {% if item.group != ns.group %}{% if ns.group %}</optgroup>{% endif %}<optgroup label="{{ item.group }}">{% set ns.group = item.group %}{% endif %}
           <option value="{{ item.id }}" {% if picked.id == item.id %}selected{% endif %}>{{ item.label }}</option>
           {% endfor %}
           {% if ns.group %}</optgroup>{% endif %}
         </select>
       </label>
+      {% if unraid_preset_ids %}<p class="help">Die Liste zeigt die Anwendungen aus den Unraid-Vorlagen. Neu lesen oder die ganze Liste geht in den Einstellungen.</p>{% endif %}
       <label>Login-Pfad
         <input name="login_path" value="{{ app.login_path if app else '/login' }}">
       </label>
