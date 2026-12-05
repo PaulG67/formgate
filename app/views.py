@@ -26,7 +26,7 @@ from app.oidc import (
     groups_from,
     new_pkce,
 )
-from app.proxy import LoginError, credential_subject, ensure_login, probe_upstream, user_allowed
+from app.proxy import LoginError, build_session_script, credential_subject, ensure_login, probe_upstream, user_allowed
 from app.security import SESSION_COOKIE, TXN_COOKIE, client_ip, cookie_secure, external_scheme, normalize_host, safe_next, same_host, valid_public_host
 from app.store import token_matches
 
@@ -60,6 +60,7 @@ def register(app):
     app.add_url_rule("/audit", "audit", audit)
     app.add_url_rule("/sessions", "sessions", sessions)
     app.add_url_rule("/sessions/<session_id>/revoke", "revoke_session", revoke_session, methods=["POST"])
+    app.add_url_rule("/_formgate/session.js", "app_session_script", app_session_script)
     app.add_url_rule("/_formgate/login", "login", login)
     app.add_url_rule("/_formgate/callback", "callback", callback)
     app.add_url_rule("/_formgate/logout", "logout", logout, methods=["POST"])
@@ -484,6 +485,25 @@ def revoke_session(session_id: str):
         return response
     store().audit("session.revoked", subject=g.user["subject"], ip=client_ip())
     return redirect(url_for("sessions", m="revoked"))
+
+
+def app_session_script():
+    if not g.user:
+        return Response(status=401)
+    app_row = store().app_by_host(request.host)
+    cookies = []
+    if app_row and app_row.get("enabled") and app_row.get("mode") == "form":
+        try:
+            ensure_login(app_row, g.user)
+        except LoginError:
+            pass
+        cookies, _updated = store().get_jar(app_row["id"], g.user["subject"])
+    body = build_session_script(app_row or {}, cookies)
+    g.proxied = True
+    response = Response(body, mimetype="text/javascript; charset=utf-8")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 def login():

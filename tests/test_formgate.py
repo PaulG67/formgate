@@ -1335,6 +1335,15 @@ def test_grimmory_login_is_detected_and_replayed(tmp_path):
         assert "accessToken_Internal" in stored
         assert "grimmory-access-token-123" in stored
         assert "refreshToken_Internal" in stored
+        assert 'src="/_formgate/session.js"' in body
+        script = client.get("/_formgate/session.js", base_url="http://books.test")
+        assert script.status_code == 200
+        assert "javascript" in script.content_type
+        script_text = script.get_data(as_text=True)
+        script_stored = " ".join(base64.b64decode(item).decode() for item in re.findall(r'atob\("([^"]+)"\)', script_text))
+        assert "accessToken_Internal" in script_stored
+        assert "grimmory-access-token-123" in script_stored
+        assert client.get("/ngsw-worker.js", base_url="http://books.test").status_code == 404
         assert server.auth == "Bearer grimmory-access-token-123"
         posted = json.loads(server.posted.decode("utf-8"))
         assert posted == {"username": "ada", "password": PASSWORD}

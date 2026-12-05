@@ -202,6 +202,79 @@ def _navidrome_login(app_row: dict, username: str, password: str) -> list:
         raise LoginError("network") from exc
 
 
+def build_session_script(app_row: dict, cookies: list) -> str:
+    parts = [
+        "(function(){try{",
+        "if(navigator.serviceWorker){navigator.serviceWorker.getRegistrations().then(function(list){list.forEach(function(item){item.unregister()})})}",
+        _session_statements(app_row or {}, cookies or []),
+        "}catch(e){}})();\n",
+    ]
+    return "".join(parts)
+
+
+def _session_statements(app_row: dict, cookies: list) -> str:
+    if _is_navidrome(app_row):
+        raw = ""
+        for item in cookies:
+            if item.get("name") == "formgate-nd":
+                raw = str(item.get("value") or "")
+        if not raw or not _navidrome_session(cookies).get("token"):
+            return ""
+        return (
+            "var e=JSON.parse(atob("
+            + json.dumps(raw)
+            + "));if(e.token)localStorage.setItem('token',e.token);"
+            "if(e.id)localStorage.setItem('userId',String(e.id));"
+            "localStorage.setItem('name',e.name||'');"
+            "localStorage.setItem('username',e.username||'');"
+            "if(e.avatar)localStorage.setItem('avatar',e.avatar);"
+            "localStorage.setItem('role',e.isAdmin?'admin':'regular');"
+            "localStorage.setItem('subsonic-salt',e.subsonicSalt||'');"
+            "localStorage.setItem('subsonic-token',e.subsonicToken||'');"
+            "localStorage.setItem('is-authenticated','true');"
+        )
+    profile = _json_profile(app_row) or {}
+    raw_store = str(profile.get("formgate_store") or "")
+    session = _json_session(cookies)
+    if not raw_store or not session:
+        return ""
+    try:
+        mapping = json.loads(raw_store)
+    except ValueError:
+        return ""
+    if not isinstance(mapping, list) or not mapping:
+        return ""
+    blob = base64.b64encode(json.dumps(session, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    mapped = base64.b64encode(json.dumps(mapping, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return (
+        "var e=JSON.parse(atob("
+        + json.dumps(blob)
+        + "));var map=JSON.parse(atob("
+        + json.dumps(mapped)
+        + "));map.forEach(function(pair){var key=pair[0],src=pair[1];if(!key||typeof src!=='string')return;"
+        "if(src.charAt(0)==='='){localStorage.setItem(key,src.slice(1));return;}"
+        "var v=e[src];if(v===undefined||v===null||v==='')return;"
+        "localStorage.setItem(key,typeof v==='string'?v:String(v));});"
+    )
+
+
+def _inject_boot(body: bytes) -> bytes:
+    text = body.decode("utf-8", errors="replace")
+    tag = '<script src="/_formgate/session.js"></script>'
+    if tag in text:
+        return body
+    lowered = text.lower()
+    for marker in ("<head", "<body", "<html"):
+        start = lowered.find(marker)
+        if start < 0:
+            continue
+        end = text.find(">", start)
+        if end < 0:
+            continue
+        return (text[: end + 1] + tag + text[end + 1 :]).encode("utf-8")
+    return body
+
+
 def _inject_navidrome(body: bytes, cookies: list) -> bytes:
     session = _navidrome_session(cookies)
     if not session.get("token"):
@@ -826,6 +899,11 @@ def _finish(app_row: dict, user: dict, client, upstream_response, previous: list
                 if injected != body:
                     body = injected
                     rewritten = True
+            if "text/html" in ctype:
+                booted = _inject_boot(body)
+                if booted != body:
+                    body = booted
+                    rewritten = True
             headers = _response_headers(upstream_response, app_row, rewritten, decoded=decoded)
             _close(upstream_response, client)
             g.proxied = True
@@ -895,6 +973,9 @@ def _page(title: str, text: str, status: int):
 
 
 def handle_proxy(app_row: dict):
+    if request.path in ("/ngsw-worker.js", "/ngsw.json"):
+        g.proxied = True
+        return Response(status=404)
     user = g.user
     store = current_app.extensions["store"]
     if not user:
