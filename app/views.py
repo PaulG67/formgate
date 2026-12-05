@@ -1,4 +1,5 @@
 import hmac
+import json
 import queue
 import secrets
 import threading
@@ -9,6 +10,7 @@ from flask import Response, abort, current_app, g, redirect, render_template, re
 from markupsafe import escape
 
 from app.formdetect import DetectError, detect_login_form
+from app.logins import LOGIN_PRESETS, preset_by_id, preset_form
 from app.forms import clean_app, cookie_domain, groups_from_text, session_hours
 from app.messages import AUDIT_LABELS, NOTICES
 from app.oidc import (
@@ -42,12 +44,17 @@ def register(app):
     app.add_url_rule("/", "home", home)
     app.add_url_rule("/apps/new", "new_app", new_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/detect", "detect_fields", detect_fields, methods=["POST"])
+    app.add_url_rule("/apps/preset", "apply_preset", apply_preset, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>", "edit_app", edit_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>/test", "test_app", test_app, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>/delete", "delete_app", delete_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>/credentials", "credentials", credentials, methods=["GET", "POST"])
     app.add_url_rule("/help", "help", help_page)
     app.add_url_rule("/settings", "settings", settings, methods=["GET", "POST"])
+
+    @app.context_processor
+    def known_logins():
+        return {"login_presets": LOGIN_PRESETS}
     app.add_url_rule("/audit", "audit", audit)
     app.add_url_rule("/sessions", "sessions", sessions)
     app.add_url_rule("/sessions/<session_id>/revoke", "revoke_session", revoke_session, methods=["POST"])
@@ -243,11 +250,11 @@ def new_app():
     if not _paced("admin", 30, 600):
         return _too_many()
     try:
-        fields = clean_app(request.form, store())
+        fields = clean_app(_incoming_form(), store())
         app_id = store().save_app(fields)
         _save_shared_secret(app_id, fields, creating=True)
     except ValueError as exc:
-        return render_template("app_form.html", app=_draft(), error=str(exc), callbacks=_callbacks()), 400
+        return render_template("app_form.html", app=_display_draft(), error=str(exc), callbacks=_callbacks()), 400
     store().audit("app.created", subject=g.user["subject"], ip=client_ip(), app_id=app_id, detail=fields["public_host"])
     return redirect(url_for("edit_app", app_id=app_id, m="saved"))
 
@@ -275,11 +282,11 @@ def edit_app(app_id: int):
     if not _paced("admin", 30, 600):
         return _too_many()
     try:
-        fields = clean_app(request.form, store(), app_id)
+        fields = clean_app(_incoming_form(), store(), app_id)
         store().save_app(fields, app_id)
         _save_shared_secret(app_id, fields, creating=False)
     except ValueError as exc:
-        draft = _draft()
+        draft = _display_draft()
         draft["id"] = app_id
         return render_template("app_form.html", app=draft, error=str(exc), callbacks=_callbacks()), 400
     store().audit("app.updated", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
@@ -630,6 +637,60 @@ def _settings_values(data) -> dict:
         "session_hours": data.get_setting("session_hours", "12"),
         "admin_groups": data.get_setting("admin_groups"),
     }
+
+
+def apply_preset():
+    denied = _need_admin()
+    if denied:
+        return denied
+    if not _csrf():
+        abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+    if not _paced("admin", 30, 600):
+        return _too_many()
+    draft = _display_draft()
+    posted_id = (request.form.get("app_id") or "").strip()
+    if posted_id.isdigit():
+        draft["id"] = int(posted_id)
+    preset = preset_by_id(request.form.get("login_preset") or "")
+    if not preset:
+        return render_template(
+            "app_form.html",
+            app=draft,
+            error="Wähle eine bekannte Anmeldung.",
+            callbacks=_callbacks(),
+        )
+    return render_template(
+        "app_form.html",
+        app=draft,
+        error="",
+        callbacks=_callbacks(),
+        detected=preset["hint"] + " Die Felder sind eingetragen. Benutzername und Passwort eintragen und speichern.",
+    )
+
+
+def _incoming_form():
+    merged = request.form.to_dict(flat=True)
+    preset = preset_by_id(merged.get("login_preset") or "")
+    if preset:
+        merged.update(preset_form(preset))
+    return merged
+
+
+def _display_draft() -> dict:
+    draft = _draft()
+    preset = preset_by_id(request.form.get("login_preset") or "")
+    if not preset:
+        return draft
+    fields = preset_form(preset)
+    draft["mode"] = "form"
+    draft["login_path"] = fields["login_path"]
+    draft["username_field"] = fields["username_field"]
+    draft["password_field"] = fields["password_field"]
+    draft["csrf_field"] = fields["csrf_field"]
+    draft["success_cookie"] = fields["success_cookie"]
+    draft["extra_raw"] = fields["extra_fields"]
+    draft["extra_fields"] = json.loads(fields["extra_fields"])
+    return draft
 
 
 def _draft() -> dict:

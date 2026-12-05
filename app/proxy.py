@@ -290,25 +290,29 @@ def _json_login(app_row: dict, username: str, password: str) -> list:
             for key, value in extra_body.items():
                 if isinstance(key, str) and key not in payload and isinstance(value, (str, int, float)):
                     payload[key] = value
+    headers = {"Accept": "application/json"}
+    login_header = str(profile.get("formgate_login_header") or "")
+    login_value = str(profile.get("formgate_login_value") or "")
+    if _header_name(login_header) and login_value and _header_value(login_value):
+        headers[login_header] = login_value
     timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
+    posted = payload
+    as_form = str(profile.get("formgate_content") or "") == "form"
+    if as_form:
+        posted = {key: _form_value(value) for key, value in payload.items()}
     try:
         with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
             response = client.post(
                 upstream + login_path,
-                json=payload,
-                headers={"Accept": "application/json"},
+                data=posted if as_form else None,
+                json=None if as_form else posted,
+                headers=headers,
             )
             if response.status_code in (401, 403):
                 raise LoginError("json-denied")
             if response.status_code != 200:
                 raise LoginError("login-failed")
-            data = {}
-            try:
-                loaded = response.json()
-            except ValueError:
-                loaded = None
-            if isinstance(loaded, dict):
-                data = _scalar_body(loaded)
+            data = _login_body(response)
             cookies = _dump_cookies(client)
             token = ""
             preferred = str(profile.get("formgate_token") or "")
@@ -335,6 +339,43 @@ def _json_login(app_row: dict, username: str, password: str) -> list:
         raise
     except httpx.HTTPError as exc:
         raise LoginError("network") from exc
+
+
+def _header_name(name: str) -> bool:
+    return bool(name) and len(name) <= 48 and all(ch.isalnum() or ch == "-" for ch in name)
+
+
+def _header_value(value: str) -> bool:
+    return bool(value) and len(value) <= 2000 and "\r" not in value and "\n" not in value
+
+
+def _form_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _plain_token(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    token = text.strip().strip('"')
+    if not 20 <= len(token) <= 4000 or any(ch.isspace() for ch in token) or "<" in token:
+        return ""
+    return token
+
+
+def _login_body(response) -> dict:
+    try:
+        loaded = response.json()
+    except ValueError:
+        loaded = None
+    if isinstance(loaded, dict):
+        return _scalar_body(loaded)
+    if isinstance(loaded, str):
+        token = _plain_token(loaded)
+        return {"token": token} if token else {}
+    token = _plain_token(response.text)
+    return {"token": token} if token else {}
 
 
 def _scalar_body(data: dict) -> dict:
@@ -396,16 +437,21 @@ def _inject_json(body: bytes, cookies: list, app_row: dict) -> bytes:
 def _with_json_auth(headers: dict, cookies: list, app_row: dict) -> dict:
     profile = _json_profile(app_row) or {}
     name = str(profile.get("formgate_header") or "")
-    if not name or len(name) > 48 or any(ch in name for ch in "\r\n ") or not all(ch.isalnum() or ch == "-" for ch in name):
+    if not _header_name(name):
         return headers
     token = _json_token(cookies, str(profile.get("formgate_token") or ""))
     if not token or any(ch in token for ch in "\r\n"):
         return headers
     prefix = str(profile.get("formgate_prefix") or "")
-    value = token
-    if prefix and not token.lower().startswith(prefix.lower()):
+    if "{token}" in prefix:
+        if '"' in token or "\\" in token:
+            return headers
+        value = prefix.replace("{token}", token)
+    elif prefix and not token.lower().startswith(prefix.lower()):
         value = prefix + " " + token
-    if any(ch in value for ch in "\r\n"):
+    else:
+        value = token
+    if not _header_value(value):
         return headers
     for key in list(headers):
         if key.lower() == name.lower():

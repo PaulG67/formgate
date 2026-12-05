@@ -62,7 +62,20 @@
 
     <fieldset>
       <legend>Formular</legend>
-      <p class="help">Diese Felder gelten nur für Formular-Login. Felder erkennen liest die Login-Seite über die öffentliche Adresse. Zeigt die schon auf FormGate, wird die interne Adresse gelesen. Versteckte Felder schickt FormGate automatisch mit. Hat die Seite kein HTML-Formular, liest Felder erkennen das Skript und trägt eine JSON-Anmeldung ein. Navidrome bleibt eine eigene Variante. Die Zusatzfelder formgate_ beim Speichern behalten. Währenddessen steht oben, welcher Schritt läuft und ob ein Login erkannt wurde.</p>
+      <p class="help">Diese Felder gelten nur für Formular-Login. Eine bekannte Anmeldung trägt Pfad und Felder ein. Danach nur Benutzername und Passwort. Beim Speichern gilt die Auswahl. Keine Vorlage lässt die Felder so, wie sie stehen. Felder erkennen liest eine unbekannte Seite. Zusatzfelder formgate_ beim Speichern behalten.</p>
+      {% set picked = namespace(id='') %}
+      {% if app and app.extra_fields is mapping %}{% set picked.id = app.extra_fields.get('formgate_preset', '') %}{% endif %}
+      <label>Bekannte Anmeldung
+        <select name="login_preset">
+          <option value="" {% if not picked.id %}selected{% endif %}>Keine Vorlage</option>
+          {% set ns = namespace(group='') %}
+          {% for item in login_presets %}
+          {% if item.group != ns.group %}{% if ns.group %}</optgroup>{% endif %}<optgroup label="{{ item.group }}">{% set ns.group = item.group %}{% endif %}
+          <option value="{{ item.id }}" {% if picked.id == item.id %}selected{% endif %}>{{ item.label }}</option>
+          {% endfor %}
+          {% if ns.group %}</optgroup>{% endif %}
+        </select>
+      </label>
       <label>Login-Pfad
         <input name="login_path" value="{{ app.login_path if app else '/login' }}">
       </label>
@@ -108,6 +121,7 @@
       <p class="help">Das Passwort wird verschlüsselt gespeichert und danach nicht mehr angezeigt. Ein gemeinsames Konto gilt für alle. Bei eigenen Zugangsdaten speichert dieses Formular dein Konto; andere Personen tragen ihres über den Link auf der Startseite ein.</p>
     </fieldset>
 
+    <button type="submit" class="alt" formaction="{{ url_for('apply_preset') }}">Felder aus der Auswahl eintragen</button>
     <button type="submit" class="alt" formaction="{{ url_for('detect_fields') }}">Felder erkennen</button>
     <button type="submit">Speichern</button>
   </form>

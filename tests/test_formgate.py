@@ -15,7 +15,9 @@ from jwt.algorithms import RSAAlgorithm
 
 from app.crypto import decrypt, encrypt
 from app.factory import create_app
+from app.forms import FIELD_NAME
 from app.htmlform import hidden_inputs
+from app.logins import LOGIN_PRESETS, preset_by_id
 from app.oidc import OidcError, decode_id_token
 from app.proxy import _rewrite_location
 from app.security import SESSION_COOKIE, host_is_safe, safe_next
@@ -1002,6 +1004,167 @@ class _Oidc(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         return
+
+
+def test_known_logins_are_a_closed_selectable_list(tmp_path):
+    ids = [item["id"] for item in LOGIN_PRESETS]
+    assert len(ids) >= 30
+    assert len(ids) == len(set(ids))
+    for item in LOGIN_PRESETS:
+        assert item["login_path"].startswith("/") and "://" not in item["login_path"]
+        assert FIELD_NAME.match(item["username_field"])
+        assert FIELD_NAME.match(item["password_field"])
+        for key, value in item["extra_fields"].items():
+            assert FIELD_NAME.match(key)
+            assert isinstance(value, str) and "\n" not in value and "\r" not in value
+        assert preset_by_id(item["id"])["label"] == item["label"]
+    app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+    data = app.extensions["store"]
+    data.set_setting("oidc_issuer", "https://id.example")
+    data.set_setting("oidc_client_id", "client")
+    data.set_client_secret(SECRET)
+    data.set_setting("admin_host", "admin.test")
+    data.set_admin_subjects(["user-1"])
+    session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+    client = app.test_client()
+    client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+    page = client.get("/apps/new", base_url="http://admin.test")
+    assert page.status_code == 200
+    text = page.get_data(as_text=True)
+    assert '<select name="login_preset">' in text
+    assert '<input name="login_preset"' not in text
+    for preset_id in ("navidrome", "seerr-plex", "jellyfin", "nextcloud", "qbittorrent", "mealie"):
+        assert f'value="{preset_id}"' in text
+    filled = client.post(
+        "/apps/preset",
+        data={
+            "csrf": session["csrf"],
+            "name": "Filme",
+            "public_host": "jelly.test",
+            "upstream": "http://192.168.50.40:8096",
+            "mode": "form",
+            "enabled": "1",
+            "credential_mode": "shared",
+            "login_preset": "jellyfin",
+            "login_path": "/wrong",
+        },
+        base_url="http://admin.test",
+    )
+    assert filled.status_code == 200
+    filled_text = filled.get_data(as_text=True)
+    assert 'value="/Users/AuthenticateByName"' in filled_text
+    assert 'value="Username"' in filled_text
+    assert 'value="Pw"' in filled_text
+    assert "X-Emby-Authorization" in filled_text
+    assert "Die Felder sind eingetragen." in filled_text
+    saved = client.post(
+        "/apps/new",
+        data={
+            "csrf": session["csrf"],
+            "name": "Filme",
+            "public_host": "jelly.test",
+            "upstream": "http://192.168.50.40:8096",
+            "mode": "gate",
+            "enabled": "1",
+            "credential_mode": "shared",
+            "login_preset": "navidrome",
+            "login_path": "/wrong",
+            "username_field": "nope",
+            "password_field": "nope",
+            "username": "ada",
+            "password": PASSWORD,
+        },
+        base_url="http://admin.test",
+        follow_redirects=False,
+    )
+    assert saved.status_code == 302
+    stored = data.app_by_host("jelly.test")
+    assert stored["mode"] == "form"
+    assert stored["login_path"] == "/auth/login"
+    assert stored["username_field"] == "username"
+    assert stored["extra_fields"]["formgate_login"] == "navidrome"
+    assert stored["extra_fields"]["formgate_preset"] == "navidrome"
+
+
+def test_jellyfin_preset_sends_the_media_browser_header(tmp_path):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            self.server.login_header = self.headers.get("X-Emby-Authorization", "")
+            if self.path.startswith("/Users/AuthenticateByName"):
+                body = json.dumps({"AccessToken": "jelly-token-value-123456", "User": {"Name": "ada"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            self.server.auth = self.headers.get("Authorization", "")
+            if 'Token="jelly-token-value-123456"' in self.server.auth:
+                body = b"JELLY"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.posted = b""
+    server.login_header = ""
+    server.auth = ""
+    port = server.server_port
+    try:
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+        saved = client.post(
+            "/apps/new",
+            data={
+                "csrf": session["csrf"],
+                "name": "Jellyfin",
+                "public_host": "jelly.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": "1",
+                "credential_mode": "shared",
+                "login_preset": "jellyfin",
+                "username": "ada",
+                "password": PASSWORD,
+            },
+            base_url="http://admin.test",
+        )
+        assert saved.status_code == 302
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="jelly.test")
+        opened = client.get("/", base_url="http://jelly.test")
+        assert opened.status_code == 200
+        assert opened.get_data() == b"JELLY"
+        assert server.login_header.startswith("MediaBrowser ")
+        posted = json.loads(server.posted.decode("utf-8"))
+        assert posted["Username"] == "ada"
+        assert posted["Pw"] == PASSWORD
+        assert "MediaBrowser" in server.auth
+        assert 'Token="jelly-token-value-123456"' in server.auth
+    finally:
+        server.shutdown()
 
 
 def _serve(handler):
