@@ -721,6 +721,128 @@ def test_navidrome_login_is_detected_and_replayed(tmp_path):
         server.shutdown()
 
 
+def test_seerr_offers_the_login_choice_and_plex_opens_it(tmp_path, monkeypatch):
+    settings = json.dumps(
+        {
+            "initialized": True,
+            "applicationTitle": "Seerr",
+            "mediaServerType": 1,
+            "mediaServerLogin": True,
+            "localLogin": True,
+        }
+    ).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/api/v1/settings/public"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(settings)))
+                self.end_headers()
+                self.wfile.write(settings)
+                return
+            if "connect.sid=ok" in self.headers.get("Cookie", ""):
+                body = b"SEERR"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(401)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            if self.path.startswith("/api/v1/auth/plex"):
+                data = json.loads(raw.decode("utf-8"))
+                if data.get("authToken") == "plex-token":
+                    body = b'{"id":1}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Set-Cookie", "connect.sid=ok; Path=/")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.posted = b""
+    port = server.server_port
+    try:
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+        fields = {
+            "csrf": session["csrf"],
+            "name": "Seerr",
+            "public_host": f"127.0.0.1:{port}",
+            "upstream": f"http://127.0.0.1:{port}",
+            "mode": "form",
+            "enabled": "1",
+            "credential_mode": "shared",
+            "login_path": "/login",
+        }
+        offered = client.post("/apps/detect", data=fields, base_url="http://admin.test")
+        assert offered.status_code == 200
+        text = offered.get_data(as_text=True)
+        assert "Anmeldung auswählen" in text
+        assert 'value="plex"' in text
+        assert 'value="local"' in text
+        assert "Abgeschlossen. Mehrere Anmeldungen gefunden." in text
+        chosen = client.post("/apps/detect", data={**fields, "login_choice": "plex"}, base_url="http://admin.test")
+        assert chosen.status_code == 200
+        chosen_text = chosen.get_data(as_text=True)
+        assert 'value="/api/v1/auth/plex"' in chosen_text
+        assert "formgate_login" in chosen_text
+        assert "plex" in chosen_text
+        assert "Abgeschlossen. Login erkannt." in chosen_text
+        monkeypatch.setattr("app.proxy._plex_auth_token", lambda username, password: "plex-token")
+        app_id = data.save_app(
+            {
+                "name": "Seerr",
+                "public_host": "seerr.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": "/api/v1/auth/plex",
+                "username_field": "username",
+                "password_field": "password",
+                "csrf_field": "",
+                "extra_fields": {"formgate_login": "plex"},
+                "success_cookie": "connect.sid",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="seerr.test")
+        opened = client.get("/", base_url="http://seerr.test")
+        assert opened.status_code == 200
+        assert opened.get_data() == b"SEERR"
+        assert b"plex-token" not in opened.data
+        assert PASSWORD.encode() not in server.posted
+        assert b"plex-token" in server.posted
+    finally:
+        server.shutdown()
+
+
 def test_admin_post_without_csrf_is_rejected(tmp_path):
     app = create_app(tmp_path, testing=True, trust_proxy=False)
     data = app.extensions["store"]

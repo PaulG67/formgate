@@ -3,6 +3,29 @@
 {% set cred = app.credential_mode if app else "shared" %}
 {% set forward = app.forward_host if app else "upstream" %}
 <p class="back"><a href="{{ url_for('home') }}">Alle Anwendungen</a></p>
+{% if choices %}
+<form class="card" method="post" action="{{ url_for('detect_fields') }}">
+  <h2>Anmeldung auswählen</h2>
+  <p class="help">Die Seite bietet mehrere Anmeldungen. Eine wählen und übernehmen. Danach Benutzername und Passwort eintragen und speichern.</p>
+  <input type="hidden" name="csrf" value="{{ me.csrf }}">
+  {% if editing %}<input type="hidden" name="app_id" value="{{ app.id }}">{% endif %}
+  <input type="hidden" name="name" value="{{ app.name if app else '' }}">
+  <input type="hidden" name="public_host" value="{{ app.public_host if app else '' }}">
+  <input type="hidden" name="upstream" value="{{ app.upstream if app else '' }}">
+  <input type="hidden" name="mode" value="form">
+  <input type="hidden" name="enabled" value="{{ '1' if not app or app.enabled else '' }}">
+  <input type="hidden" name="credential_mode" value="{{ cred }}">
+  <input type="hidden" name="allowed_groups" value="{{ app.allowed_groups | join(', ') if app and app.allowed_groups else '' }}">
+  <input type="hidden" name="login_path" value="{{ app.login_path if app else '/login' }}">
+  <input type="hidden" name="forward_host" value="{{ forward }}">
+  {% if not app or app.tls_verify %}<input type="hidden" name="tls_verify" value="1">{% endif %}
+  {% for item in choices %}
+  <label class="choice"><input type="radio" name="login_choice" value="{{ item.id }}" {% if loop.first %}checked{% endif %}> {{ item.label }}</label>
+  <p class="help">{{ item.hint }}</p>
+  {% endfor %}
+  <button type="submit">Diese Anmeldung übernehmen</button>
+</form>
+{% endif %}
 <div class="split">
   <form class="card" method="post" action="{{ url_for('edit_app', app_id=app.id) if editing else url_for('new_app') }}" autocomplete="off">
     <h1>{{ app.name if editing else "Neue Anwendung" }}</h1>

@@ -45,7 +45,7 @@
     </div>
     <h3>Formular, nur bei Formular-Login</h3>
     <ul>
-      <li>Login-Pfad, zum Beispiel <code>/login</code>. Das ist der Pfad auf der internen Adresse. Bei einer Skript-Seite wie Navidrome <code>/app/#/login</code>. <strong>Felder erkennen</strong> liest das HTML und, wenn dort kein Formular steht, das Skript der Seite. Eingetragen werden Benutzer-Feld, Passwort-Feld, CSRF, Zusatzfelder, Host-Header und TLS. Bei einer JSON-Anmeldung kommen Zusatzfelder <code>formgate_</code> dazu. Diese beim Speichern behalten.</li>
+      <li>Login-Pfad, zum Beispiel <code>/login</code>. Das ist der Pfad auf der internen Adresse. Bei einer Skript-Seite wie Navidrome <code>/app/#/login</code>. <strong>Felder erkennen</strong> liest das HTML und, wenn dort kein Formular steht, das Skript der Seite. Eingetragen werden Benutzer-Feld, Passwort-Feld, CSRF, Zusatzfelder, Host-Header und TLS. Bei einer JSON-Anmeldung kommen Zusatzfelder <code>formgate_</code> dazu. Diese beim Speichern behalten. Bietet die Seite mehrere Anmeldungen, zum Beispiel Plex und E-Mail bei Seerr, erscheint die Auswahl. Plex verwendet das Plex-Konto.</li>
       <li>Benutzer-Feld und Passwort-Feld sind das <code>name</code>-Attribut im HTML der Login-Seite, oft <code>username</code> und <code>password</code>.</li>
       <li>CSRF-Feld nur eintragen, wenn die Seite ein festes verstecktes Feld hat. Andere versteckte Felder liest FormGate selbst und schickt sie mit.</li>
       <li>Erfolgs-Cookie leer lassen, wenn eine Weiterleitung weg von der Login-Seite Erfolg bedeutet. Sonst den Cookie-Namen eintragen, der danach vorhanden sein muss.</li>

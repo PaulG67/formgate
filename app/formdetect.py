@@ -94,7 +94,7 @@ def _login_from_fields(form: dict) -> dict | None:
     }
 
 
-def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow_loopback: bool, progress=None) -> dict:
+def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow_loopback: bool, progress=None, choice: str = "") -> dict:
     def report(message: str) -> None:
         if progress:
             progress(message)
@@ -109,9 +109,18 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
     paths = _paths(login_path)
     allow = allow_loopback
     found = None
+    picked = (choice or "").strip().lower()
     for base, kind in bases:
         label = "Öffentliche Adresse" if kind == "public" else "Interne Adresse"
         report(f"{label} wird gelesen: {base}")
+        try:
+            seerr = _seerr_on_base(base, kind, host, allow, report, picked)
+        except _Unreachable:
+            report(f"{base} ist nicht erreichbar.")
+            continue
+        if seerr:
+            found = seerr
+            break
         for path in paths:
             try:
                 found = _fetch_form(base, path, host, kind, allow_loopback=allow, progress=report)
@@ -126,6 +135,22 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
         raise DetectError(
             "Auf der öffentlichen Adresse und auf der internen Adresse war kein Login zu finden, weder als Formular noch im Skript der Seite."
         )
+    if found.get("app_kind") == "choice":
+        summary = _summary(found)
+        return {
+            "login_path": login_path or "/login",
+            "username_field": "username",
+            "password_field": "password",
+            "csrf_field": "",
+            "extra_fields": {},
+            "extra_raw": "",
+            "forward_host": found["forward_host"],
+            "tls_verify": found["tls_verify"],
+            "tls_checked": found["tls_checked"],
+            "app_kind": "choice",
+            "choices": found["choices"],
+            "summary": summary,
+        }
     extra_raw = json.dumps(found["extra_fields"], ensure_ascii=False, indent=2) if found["extra_fields"] else ""
     summary = _summary(found)
     return {
@@ -139,8 +164,131 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
         "tls_verify": found["tls_verify"],
         "tls_checked": found["tls_checked"],
         "app_kind": found.get("app_kind") or "form",
+        "choices": [],
+        "success_cookie": found.get("success_cookie") or "",
         "summary": summary,
     }
+
+
+_SEERR_METHODS = {
+    "plex": ("Plex", "Das Plex-Konto. FormGate meldet sich bei Plex an und öffnet damit Seerr."),
+    "jellyfin": ("Jellyfin", "Benutzername und Passwort von Jellyfin."),
+    "emby": ("Emby", "Benutzername und Passwort von Emby."),
+    "local": ("E-Mail und Passwort", "Das lokale Konto von Seerr."),
+}
+
+
+def _seerr_on_base(base: str, kind: str, public_host: str, allow_loopback: bool, progress, choice: str):
+    root = urlsplit(base)
+    if not host_is_safe(root.hostname or "", allow_loopback=allow_loopback):
+        return None
+    host_header = public_host if kind == "upstream" else ""
+    page = _read(
+        base.rstrip("/") + "/api/v1/settings/public",
+        verify=root.scheme == "https",
+        host_header=host_header,
+        allow_loopback=allow_loopback,
+        progress=progress,
+    )
+    if not page:
+        return None
+    try:
+        settings = json.loads(page["body"])
+    except ValueError:
+        return None
+    if not isinstance(settings, dict) or "mediaServerType" not in settings:
+        return None
+    if "localLogin" not in settings and "mediaServerLogin" not in settings:
+        return None
+    methods = _seerr_methods(settings)
+    if not methods:
+        return None
+    shared = {
+        "forward_host": "public" if host_header else "upstream",
+        "tls_verify": bool(kind == "upstream" and root.scheme == "https"),
+        "tls_checked": kind == "upstream",
+        "where": page["url"],
+        "cookies": [],
+    }
+    if choice:
+        if choice not in methods:
+            raise DetectError("Diese Anmeldung wird von der Seite nicht angeboten.")
+        if progress:
+            progress(_SEERR_METHODS[choice][0] + " wird eingetragen.")
+        return _seerr_profile(choice, settings, shared)
+    if len(methods) == 1:
+        if progress:
+            progress(_SEERR_METHODS[methods[0]][0] + " wird eingetragen.")
+        return _seerr_profile(methods[0], settings, shared)
+    labels = ", ".join(_SEERR_METHODS[item][0] for item in methods)
+    if progress:
+        progress("Mehrere Anmeldungen gefunden: " + labels + ".")
+    return {
+        "app_kind": "choice",
+        "choices": [{"id": item, "label": _SEERR_METHODS[item][0], "hint": _SEERR_METHODS[item][1]} for item in methods],
+        **shared,
+    }
+
+
+def _seerr_methods(settings: dict) -> list[str]:
+    methods = []
+    try:
+        server = int(settings.get("mediaServerType") or 0)
+    except (TypeError, ValueError):
+        server = 0
+    media_on = bool(settings.get("mediaServerLogin", True))
+    if media_on and server == 1:
+        methods.append("plex")
+    elif media_on and server == 2:
+        methods.append("jellyfin")
+    elif media_on and server == 3:
+        methods.append("emby")
+    if settings.get("localLogin"):
+        methods.append("local")
+    return methods
+
+
+def _seerr_profile(method: str, settings: dict, shared: dict) -> dict:
+    if method == "plex":
+        profile = {
+            "login_path": "/api/v1/auth/plex",
+            "username_field": "username",
+            "password_field": "password",
+            "csrf_field": "",
+            "extra_fields": {"formgate_login": "plex"},
+            "success_cookie": "connect.sid",
+            "app_kind": "plex",
+            "action": "/api/v1/auth/plex",
+        }
+    elif method == "local":
+        profile = {
+            "login_path": "/api/v1/auth/local",
+            "username_field": "email",
+            "password_field": "password",
+            "csrf_field": "",
+            "extra_fields": {"formgate_login": "json"},
+            "success_cookie": "connect.sid",
+            "app_kind": "json",
+            "action": "/api/v1/auth/local",
+        }
+    else:
+        extra = {"formgate_login": "json"}
+        host = str(settings.get("jellyfinHost") or "").strip()
+        if host:
+            extra["formgate_body"] = json.dumps({"hostname": host}, ensure_ascii=False)
+        path = "/api/v1/auth/jellyfin"
+        profile = {
+            "login_path": path,
+            "username_field": "username",
+            "password_field": "password",
+            "csrf_field": "",
+            "extra_fields": extra,
+            "success_cookie": "connect.sid",
+            "app_kind": "json",
+            "action": path,
+        }
+    profile.update(shared)
+    return profile
 
 
 def _bases(host: str, upstream: str) -> list[tuple[str, str]]:
@@ -590,6 +738,16 @@ def _looks_like_formgate(body: str) -> bool:
 
 
 def _summary(found: dict) -> str:
+    if found.get("app_kind") == "choice":
+        labels = ", ".join(item["label"] for item in found.get("choices") or [])
+        return f"Mehrere Anmeldungen gefunden: {labels}. Eine auswählen und diese Anmeldung übernehmen. Danach Benutzername und Passwort eintragen und speichern."
+    if found.get("app_kind") == "plex":
+        return (
+            f"Plex-Anmeldung erkannt: {found['where']}. "
+            "FormGate meldet sich mit dem Plex-Konto bei Plex an und öffnet damit Seerr. "
+            "Benutzername und Passwort sind die von Plex. "
+            "Das Zusatzfeld formgate_login muss stehen bleiben."
+        )
     if found.get("app_kind") == "json":
         extra = found.get("extra_fields") or {}
         session = []

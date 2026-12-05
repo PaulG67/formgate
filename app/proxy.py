@@ -279,12 +279,23 @@ def _json_login(app_row: dict, username: str, password: str) -> list:
         raise LoginError("login-failed")
     user_field = app_row.get("username_field") or "username"
     pass_field = app_row.get("password_field") or "password"
+    payload = {user_field: username, pass_field: password}
+    raw_body = str(profile.get("formgate_body") or "")
+    if raw_body:
+        try:
+            extra_body = json.loads(raw_body)
+        except ValueError:
+            extra_body = None
+        if isinstance(extra_body, dict):
+            for key, value in extra_body.items():
+                if isinstance(key, str) and key not in payload and isinstance(value, (str, int, float)):
+                    payload[key] = value
     timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
     try:
         with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
             response = client.post(
                 upstream + login_path,
-                json={user_field: username, pass_field: password},
+                json=payload,
                 headers={"Accept": "application/json"},
             )
             if response.status_code in (401, 403):
@@ -403,9 +414,87 @@ def _with_json_auth(headers: dict, cookies: list, app_row: dict) -> dict:
     return headers
 
 
+def _is_plex(app_row: dict) -> bool:
+    extra = app_row.get("extra_fields") or {}
+    return isinstance(extra, dict) and extra.get("formgate_login") == "plex"
+
+
+def _plex_auth_token(username: str, password: str) -> str:
+    if not host_is_safe("plex.tv", allow_loopback=False):
+        raise LoginError("blocked")
+    timeout = httpx.Timeout(5.0, read=20.0, write=20.0, pool=5.0)
+    headers = {
+        "Accept": "application/json",
+        "X-Plex-Client-Identifier": "formgate",
+        "X-Plex-Product": "FormGate",
+        "X-Plex-Version": "1",
+        "X-Plex-Device": "FormGate",
+        "X-Plex-Device-Name": "FormGate",
+        "X-Plex-Platform": "FormGate",
+    }
+    try:
+        response = httpx.post(
+            "https://plex.tv/api/v2/users/signin",
+            data={"login": username, "password": password, "noGuest": "true"},
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc
+    text = response.text.lower()
+    if response.status_code != 200:
+        if "verification" in text or "two-factor" in text or "otp" in text:
+            raise LoginError("plex-2fa")
+        raise LoginError("json-denied")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise LoginError("login-failed") from exc
+    user = payload.get("user") if isinstance(payload, dict) else None
+    token = ""
+    if isinstance(user, dict) and isinstance(user.get("authToken"), str):
+        token = user["authToken"]
+    elif isinstance(payload, dict) and isinstance(payload.get("authToken"), str):
+        token = payload["authToken"]
+    if not token or any(ch in token for ch in "\r\n"):
+        raise LoginError("login-failed")
+    return token
+
+
+def _plex_login(app_row: dict, username: str, password: str) -> list:
+    upstream = app_row["upstream"].rstrip("/")
+    parts = urlsplit(upstream)
+    hostname = parts.hostname or ""
+    _check_upstream(hostname)
+    token = _plex_auth_token(username, password)
+    timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
+            response = client.post(
+                upstream + "/api/v1/auth/plex",
+                json={"authToken": token},
+                headers={"Accept": "application/json"},
+            )
+            if response.status_code in (401, 403):
+                raise LoginError("json-denied")
+            if response.status_code != 200:
+                raise LoginError("login-failed")
+            cookies = _dump_cookies(client)
+            if not any(item.get("name") == "connect.sid" for item in cookies):
+                raise LoginError("cookie")
+            return cookies
+    except LoginError:
+        raise
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc
+
+
 def form_login(app_row: dict, username: str, password: str) -> list:
     if _is_navidrome(app_row):
         return _navidrome_login(app_row, username, password)
+    if _is_plex(app_row):
+        return _plex_login(app_row, username, password)
     if _json_profile(app_row):
         return _json_login(app_row, username, password)
     upstream = app_row["upstream"].rstrip("/")

@@ -13,6 +13,7 @@ NOTICES = {
     "no-shared-creds": "Für diese Anwendung ist noch kein Benutzername mit Passwort gespeichert. Beides eintragen und speichern, danach die Verbindung prüfen.",
     "cookie": "Nach der Anmeldung fehlt das Cookie, an dem Erfolg erkannt werden soll.",
     "json-denied": "Die Anwendung hat Benutzername oder Passwort abgelehnt.",
+    "plex-2fa": "Plex verlangt eine zusätzliche Bestätigung. Die kann FormGate nicht eingeben.",
     "login-failed": "Anmeldung an der Anwendung ist fehlgeschlagen.",
 }
 

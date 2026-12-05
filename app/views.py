@@ -160,6 +160,7 @@ def detect_fields():
     public_host = request.form.get("public_host", "")
     upstream = request.form.get("upstream", "")
     login_path = request.form.get("login_path", "")
+    login_choice = (request.form.get("login_choice") or "").strip()
     allow_loopback = bool(current_app.config.get("ALLOW_LOOPBACK"))
     events = queue.Queue()
     logger = current_app.logger
@@ -175,6 +176,7 @@ def detect_fields():
                 login_path,
                 allow_loopback=allow_loopback,
                 progress=progress,
+                choice=login_choice,
             )
             events.put(None)
             events.put(("ok", found))
@@ -197,12 +199,24 @@ def detect_fields():
                 break
             yield "<li>" + str(escape(item)) + "</li>\n"
         kind, payload = events.get()
-        if kind == "ok":
+        if kind == "ok" and payload.get("app_kind") == "choice":
+            yield '<li class="ok">Abgeschlossen. Mehrere Anmeldungen gefunden.</li></ol>\n'
+            yield render_template(
+                "app_form_body.html",
+                app=draft,
+                error="",
+                callbacks=_callbacks(),
+                detected=payload["summary"],
+                choices=payload.get("choices") or [],
+            )
+        elif kind == "ok":
             for key in ("login_path", "username_field", "password_field", "csrf_field", "extra_fields", "extra_raw", "forward_host"):
                 draft[key] = payload[key]
             if payload["tls_checked"]:
                 draft["tls_verify"] = payload["tls_verify"]
-            if payload.get("app_kind") in ("navidrome", "json"):
+            if payload.get("success_cookie"):
+                draft["success_cookie"] = payload["success_cookie"]
+            elif payload.get("app_kind") in ("navidrome", "json"):
                 draft["success_cookie"] = ""
             store().audit("form.detected", subject=g.user["subject"], ip=client_ip(), detail=draft.get("public_host", ""))
             yield '<li class="ok">Abgeschlossen. Login erkannt.</li></ol>\n'
