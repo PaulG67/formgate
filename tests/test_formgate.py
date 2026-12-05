@@ -388,6 +388,8 @@ def test_detect_reads_login_fields_from_the_app(tmp_path):
         )
         assert response.status_code == 200
         text = response.get_data(as_text=True)
+        assert "Abgeschlossen. Login erkannt." in text
+        assert "HTML-Formular mit Benutzer und Passwort erkannt." in text
         assert 'value="user"' in text
         assert 'value="pass"' in text
         assert 'value="_token"' in text
@@ -532,6 +534,8 @@ def test_script_login_is_detected_and_replayed(tmp_path):
         assert "formgate_header" in text
         assert "accessToken" in text
         assert "Skript-Anmeldung erkannt" in text
+        assert "Abgeschlossen. Login erkannt." in text
+        assert "Anmeldung im Skript erkannt." in text
         app_id = data.save_app(
             {
                 "name": "App",
@@ -672,6 +676,7 @@ def test_navidrome_login_is_detected_and_replayed(tmp_path):
         assert "formgate_login" in text
         assert "navidrome" in text
         assert "Navidrome erkannt" in text
+        assert "Abgeschlossen. Login erkannt." in text
         app_id = data.save_app(
             {
                 "name": "Musik",

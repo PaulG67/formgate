@@ -1,9 +1,12 @@
 import hmac
+import queue
 import secrets
+import threading
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
-from flask import abort, current_app, g, redirect, render_template, request, url_for
+from flask import Response, abort, current_app, g, redirect, render_template, request, stream_with_context, url_for
+from markupsafe import escape
 
 from app.formdetect import DetectError, detect_login_form
 from app.forms import clean_app, cookie_domain, groups_from_text, session_hours
@@ -154,23 +157,65 @@ def detect_fields():
             error="Felder erkennen gilt nur für Formular-Login.",
             callbacks=_callbacks(),
         ), 400
-    try:
-        found = detect_login_form(
-            request.form.get("public_host", ""),
-            request.form.get("upstream", ""),
-            request.form.get("login_path", ""),
-            allow_loopback=bool(current_app.config.get("ALLOW_LOOPBACK")),
-        )
-    except DetectError as exc:
-        return render_template("app_form.html", app=draft, error=str(exc), callbacks=_callbacks()), 400
-    for key in ("login_path", "username_field", "password_field", "csrf_field", "extra_fields", "extra_raw", "forward_host"):
-        draft[key] = found[key]
-    if found["tls_checked"]:
-        draft["tls_verify"] = found["tls_verify"]
-    if found.get("app_kind") in ("navidrome", "json"):
-        draft["success_cookie"] = ""
-    store().audit("form.detected", subject=g.user["subject"], ip=client_ip(), detail=draft.get("public_host", ""))
-    return render_template("app_form.html", app=draft, error="", callbacks=_callbacks(), detected=found["summary"])
+    public_host = request.form.get("public_host", "")
+    upstream = request.form.get("upstream", "")
+    login_path = request.form.get("login_path", "")
+    allow_loopback = bool(current_app.config.get("ALLOW_LOOPBACK"))
+    events = queue.Queue()
+    logger = current_app.logger
+
+    def progress(message: str) -> None:
+        events.put(str(message))
+
+    def work() -> None:
+        try:
+            found = detect_login_form(
+                public_host,
+                upstream,
+                login_path,
+                allow_loopback=allow_loopback,
+                progress=progress,
+            )
+            events.put(None)
+            events.put(("ok", found))
+        except DetectError as exc:
+            events.put(None)
+            events.put(("err", str(exc)))
+        except Exception:
+            logger.exception("Felder erkennen")
+            events.put(None)
+            events.put(("err", "Die Erkennung wurde abgebrochen."))
+
+    threading.Thread(target=work, daemon=True).start()
+
+    @stream_with_context
+    def generate():
+        yield render_template("detect_open.html")
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield "<li>" + str(escape(item)) + "</li>\n"
+        kind, payload = events.get()
+        if kind == "ok":
+            for key in ("login_path", "username_field", "password_field", "csrf_field", "extra_fields", "extra_raw", "forward_host"):
+                draft[key] = payload[key]
+            if payload["tls_checked"]:
+                draft["tls_verify"] = payload["tls_verify"]
+            if payload.get("app_kind") in ("navidrome", "json"):
+                draft["success_cookie"] = ""
+            store().audit("form.detected", subject=g.user["subject"], ip=client_ip(), detail=draft.get("public_host", ""))
+            yield '<li class="ok">Abgeschlossen. Login erkannt.</li></ol>\n'
+            yield render_template("app_form_body.html", app=draft, error="", callbacks=_callbacks(), detected=payload["summary"])
+        else:
+            yield '<li class="bad">Abgeschlossen. Kein Login erkannt.</li></ol>\n'
+            yield render_template("app_form_body.html", app=draft, error=payload, callbacks=_callbacks())
+        yield "</main></body></html>"
+
+    response = Response(generate(), mimetype="text/html; charset=utf-8")
+    response.headers["X-Accel-Buffering"] = "no"
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 def new_app():

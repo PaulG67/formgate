@@ -215,6 +215,36 @@ button.ghost {
 .danger, .danger-button { color: var(--warn); }
 .danger-button { background: var(--warn); color: white; }
 
+ol.status {
+  list-style: none;
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  background: var(--card);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+}
+
+ol.status li {
+  position: relative;
+  margin: 0;
+  padding: 0.2rem 0 0.2rem 1.15rem;
+  color: var(--muted);
+}
+
+ol.status li::before {
+  content: "·";
+  position: absolute;
+  left: 0;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+ol.status li.run { color: var(--ink); }
+
+ol.status li.ok { color: var(--ok); font-weight: 650; }
+
+ol.status li.bad { color: var(--warn); font-weight: 650; }
+
 .notice, .error {
   border-radius: 12px;
   padding: 0.7rem 0.85rem;

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Felder werden erkannt · FormGate</title>
+  <link rel="icon" href="{{ url_for('static', filename='icon.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="{{ url_for('home') }}">
+      <img src="{{ url_for('static', filename='icon.png') }}" width="36" height="36" alt="">
+      <span>FormGate <small>{{ version }}</small></span>
+    </a>
+    {% if me and on_admin %}
+    <nav class="nav">
+      <a href="{{ url_for('home') }}">Anwendungen</a>
+      {% if is_admin %}
+      <a href="{{ url_for('help') }}">Hilfe</a>
+      <a href="{{ url_for('audit') }}">Protokoll</a>
+      <a href="{{ url_for('sessions') }}">Sitzungen</a>
+      <a href="{{ url_for('settings') }}">Einstellungen</a>
+      {% endif %}
+    </nav>
+    <p class="who">{{ me.display_name }}</p>
+    {% endif %}
+  </header>
+  <main>
+    <h1>Felder werden erkannt</h1>
+    <p class="help">Die Zeilen erscheinen, während FormGate die Adressen liest. Die letzte Zeile sagt, ob ein Login erkannt wurde.</p>
+    <ol class="status" aria-live="polite">
+      <li class="run">Erkennung gestartet.</li>
+<!-- {% for _ in range(40) %}................................{% endfor %} -->

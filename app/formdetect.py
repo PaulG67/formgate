@@ -94,7 +94,11 @@ def _login_from_fields(form: dict) -> dict | None:
     }
 
 
-def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow_loopback: bool) -> dict:
+def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow_loopback: bool, progress=None) -> dict:
+    def report(message: str) -> None:
+        if progress:
+            progress(message)
+
     host = (public_host or "").strip().lower()
     internal = (upstream or "").strip()
     if not valid_public_host(host) or "://" in host or "/" in host:
@@ -106,10 +110,13 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
     allow = allow_loopback
     found = None
     for base, kind in bases:
+        label = "Öffentliche Adresse" if kind == "public" else "Interne Adresse"
+        report(f"{label} wird gelesen: {base}")
         for path in paths:
             try:
-                found = _fetch_form(base, path, host, kind, allow_loopback=allow)
+                found = _fetch_form(base, path, host, kind, allow_loopback=allow, progress=report)
             except _Unreachable:
+                report(f"{base} ist nicht erreichbar.")
                 break
             if found:
                 break
@@ -158,7 +165,7 @@ def _paths(login_path: str) -> list[str]:
     return paths
 
 
-def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loopback: bool) -> dict | None:
+def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loopback: bool, progress=None) -> dict | None:
     root = urlsplit(base)
     hostname = root.hostname or ""
     if not host_is_safe(hostname, allow_loopback=allow_loopback):
@@ -180,7 +187,13 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
         seen.add(key)
         tried += 1
         try:
-            page = _read(url, verify=verify and root.scheme == "https", host_header=host_header, allow_loopback=allow_loopback)
+            page = _read(
+                url,
+                verify=verify and root.scheme == "https",
+                host_header=host_header,
+                allow_loopback=allow_loopback,
+                progress=progress,
+            )
         except _Unreachable:
             unreachable += 1
             continue
@@ -195,7 +208,11 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
             "where": page["url"],
             "cookies": page["cookies"],
         }
+        if progress and page.get("url"):
+            progress(f"Antwort von {page['url']}.")
         if parsed:
+            if progress:
+                progress("HTML-Formular mit Benutzer und Passwort erkannt.")
             return {
                 "login_path": final.path or path,
                 "username_field": parsed["username_field"],
@@ -207,6 +224,8 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
                 **shared,
             }
         if _looks_like_navidrome(page["body"]):
+            if progress:
+                progress("Navidrome erkannt.")
             return {
                 "login_path": _navidrome_login_path(page["body"]),
                 "username_field": "username",
@@ -223,8 +242,11 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
             verify=verify and root.scheme == "https",
             host_header=host_header,
             allow_loopback=allow_loopback,
+            progress=progress,
         )
         if scripted:
+            if progress:
+                progress("Anmeldung im Skript erkannt.")
             return {
                 "login_path": scripted["login_path"],
                 "username_field": scripted["username_field"],
@@ -241,7 +263,7 @@ def _fetch_form(base: str, path: str, public_host: str, kind: str, *, allow_loop
     return None
 
 
-def _read(url: str, *, verify: bool, host_header: str, allow_loopback: bool, limit: int = 1_000_000) -> dict | None:
+def _read(url: str, *, verify: bool, host_header: str, allow_loopback: bool, limit: int = 1_000_000, progress=None) -> dict | None:
     current = url
     try:
         with httpx.Client(timeout=httpx.Timeout(3.0, read=5.0), follow_redirects=False, verify=verify) as client:
@@ -266,6 +288,8 @@ def _read(url: str, *, verify: bool, host_header: str, allow_loopback: bool, lim
                     return None
                 body = response.content[:limit].decode("utf-8", errors="replace")
                 if _looks_like_formgate(body):
+                    if progress:
+                        progress("Die Antwort kommt von FormGate selbst.")
                     return None
                 return {"url": str(response.url), "body": body, "cookies": _cookie_names(response)}
     except httpx.HTTPError as exc:
@@ -363,7 +387,7 @@ def parse_script_login(text: str) -> dict | None:
     return best
 
 
-def _script_login_on_page(page: dict, *, verify: bool, host_header: str, allow_loopback: bool) -> dict | None:
+def _script_login_on_page(page: dict, *, verify: bool, host_header: str, allow_loopback: bool, progress=None) -> dict | None:
     body = page.get("body") or ""
     reader = _Scripts()
     reader.feed(body)
@@ -377,8 +401,14 @@ def _script_login_on_page(page: dict, *, verify: bool, host_header: str, allow_l
         absolute = _same_host_script(page.get("url") or "", src)
         if absolute and absolute not in urls:
             urls.append(absolute)
+    if not urls:
+        return None
+    if progress:
+        progress("Skripte der Seite werden gelesen.")
     urls.sort(key=_script_rank, reverse=True)
     for script_url in urls[:6]:
+        if progress:
+            progress(f"Skript {urlsplit(script_url).path or script_url} wird gelesen.")
         try:
             loaded = _read(
                 script_url,

@@ -1,0 +1,128 @@
+{% set editing = app and app.id is defined %}
+{% set mode = app.mode if app else "form" %}
+{% set cred = app.credential_mode if app else "shared" %}
+{% set forward = app.forward_host if app else "upstream" %}
+<p class="back"><a href="{{ url_for('home') }}">Alle Anwendungen</a></p>
+<div class="split">
+  <form class="card" method="post" action="{{ url_for('edit_app', app_id=app.id) if editing else url_for('new_app') }}" autocomplete="off">
+    <h1>{{ app.name if editing else "Neue Anwendung" }}</h1>
+    {% if detected %}<p class="notice" role="status">{{ detected }}</p>{% endif %}
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <input type="hidden" name="csrf" value="{{ me.csrf }}">
+    {% if editing %}<input type="hidden" name="app_id" value="{{ app.id }}">{% endif %}
+
+    <fieldset>
+      <legend>Adresse</legend>
+      <label>Name
+        <input name="name" required maxlength="80" value="{{ app.name if app else '' }}">
+      </label>
+      <label>Öffentliche Adresse
+        <input name="public_host" required spellcheck="false" placeholder="files.example.com" value="{{ app.public_host if app else '' }}">
+      </label>
+      <p class="help">Der Hostname in Zoraxy. Ohne https:// und ohne Pfad.</p>
+      <label>Interne Adresse
+        <input name="upstream" required spellcheck="false" placeholder="http://192.168.1.10:8080" value="{{ app.upstream if app else '' }}">
+      </label>
+      <p class="help">So erreicht FormGate die Anwendung im Netz. Containername oder LAN-Adresse, nicht 127.0.0.1.</p>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if not app or app.enabled %}checked{% endif %}> Aktiv</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Wer darf sie öffnen</legend>
+      <label class="choice"><input type="radio" name="mode" value="gate" {% if mode == "gate" %}checked{% endif %}> Nur Schutz. Die Anwendung hat kein eigenes Login.</label>
+      <label class="choice"><input type="radio" name="mode" value="form" {% if mode == "form" %}checked{% endif %}> Formular-Login. FormGate meldet mit Benutzer und Passwort an.</label>
+      <label>Pocket-ID-Gruppen
+        <input name="allowed_groups" placeholder="leer = jede angemeldete Person" value="{{ app.allowed_groups | join(', ') if app else '' }}">
+      </label>
+      <p class="help">Namen exakt wie in Pocket ID, kommagetrennt. Leer: jede angemeldete Person.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Formular</legend>
+      <p class="help">Diese Felder gelten nur für Formular-Login. Felder erkennen liest die Login-Seite über die öffentliche Adresse. Zeigt die schon auf FormGate, wird die interne Adresse gelesen. Versteckte Felder schickt FormGate automatisch mit. Hat die Seite kein HTML-Formular, liest Felder erkennen das Skript und trägt eine JSON-Anmeldung ein. Navidrome bleibt eine eigene Variante. Die Zusatzfelder formgate_ beim Speichern behalten. Währenddessen steht oben, welcher Schritt läuft und ob ein Login erkannt wurde.</p>
+      <label>Login-Pfad
+        <input name="login_path" value="{{ app.login_path if app else '/login' }}">
+      </label>
+      <div class="pair">
+        <label>Benutzer-Feld
+          <input name="username_field" value="{{ app.username_field if app else 'username' }}">
+        </label>
+        <label>Passwort-Feld
+          <input name="password_field" value="{{ app.password_field if app else 'password' }}">
+        </label>
+      </div>
+      <div class="pair">
+        <label>CSRF-Feld
+          <input name="csrf_field" placeholder="leer, wenn keins existiert" value="{{ app.csrf_field if app else '' }}">
+        </label>
+        <label>Erfolgs-Cookie
+          <input name="success_cookie" placeholder="optional, z. B. session" value="{{ app.success_cookie if app else '' }}">
+        </label>
+      </div>
+      <p class="help">Leer beim Cookie: Erfolg ist eine Weiterleitung weg von der Login-Seite. Sonst muss dieses Cookie danach da sein.</p>
+      <label>Zusatzfelder
+        <textarea name="extra_fields" rows="3" spellcheck="false" placeholder='{"remember": "1"}'>{% if app and app.extra_raw is defined %}{{ app.extra_raw }}{% elif app and app.extra_fields %}{{ app.extra_fields | tojson }}{% endif %}</textarea>
+      </label>
+      <label>Host-Header an die Anwendung
+        <select name="forward_host">
+          <option value="upstream" {% if forward == "upstream" %}selected{% endif %}>Interne Adresse. Passt für die meisten Container.</option>
+          <option value="public" {% if forward == "public" %}selected{% endif %}>Öffentliche Adresse. Wenn die Anwendung ihre Links selbst daraus baut.</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="tls_verify" value="1" {% if not app or app.tls_verify %}checked{% endif %}> TLS-Zertifikat der internen Adresse prüfen</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Zugangsdaten</legend>
+      <label class="choice"><input type="radio" name="credential_mode" value="shared" {% if cred == "shared" %}checked{% endif %}> Ein gemeinsames Konto für alle, die öffnen dürfen.</label>
+      <label class="choice"><input type="radio" name="credential_mode" value="user" {% if cred == "user" %}checked{% endif %}> Jede Person hat eigene Zugangsdaten.</label>
+      <label>Benutzername
+        <input name="username" autocomplete="off" spellcheck="false" value="{{ username if username is defined else (app.username if app and app.username is defined else '') }}">
+      </label>
+      <label>Passwort
+        <input name="password" type="password" autocomplete="new-password" placeholder="{{ 'leer lassen, um es zu behalten' if editing else '' }}">
+      </label>
+      <p class="help">Das Passwort wird verschlüsselt gespeichert und danach nicht mehr angezeigt. Ein gemeinsames Konto gilt für alle. Bei eigenen Zugangsdaten speichert dieses Formular dein Konto; andere Personen tragen ihres über den Link auf der Startseite ein.</p>
+    </fieldset>
+
+    <button type="submit" class="alt" formaction="{{ url_for('detect_fields') }}">Felder erkennen</button>
+    <button type="submit">Speichern</button>
+  </form>
+
+  <aside>
+    <article class="card">
+      <h2>In Zoraxy</h2>
+      <ol>
+        <li>Proxy-Regel mit der öffentlichen Adresse anlegen.</li>
+        <li>Ziel ist dieser Container, Port 8795.</li>
+        <li>Authentication Provider auf None lassen.</li>
+        <li>Overwrite Host Header aus lassen.</li>
+        <li>Die Anwendung nicht noch einmal selbst veröffentlichen.</li>
+      </ol>
+      <p><a href="{{ url_for('help') }}">Ganze Anleitung, vom Namen bis zum Aufruf aus dem Internet</a></p>
+    </article>
+    <article class="card">
+      <h2>In Pocket ID</h2>
+      <p>Diese Callback-URL zur Anwendung hinzufügen:</p>
+      {% if editing %}
+      <code class="block">https://{{ app.public_host }}/_formgate/callback</code>
+      <p class="help">Mit https, weil Zoraxy das Zertifikat für diese Adresse macht. Ohne Schrägstrich am Ende.</p>
+      {% else %}
+      <p class="help">Steht hier, sobald die Anwendung gespeichert ist.</p>
+      {% endif %}
+      {% if callbacks %}
+      <p class="help">Alle eingetragenen Callbacks:</p>
+      <ul class="codes">
+        {% for url in callbacks %}<li><code>{{ url }}</code></li>{% endfor %}
+      </ul>
+      {% endif %}
+    </article>
+    {% if editing %}
+    <form method="post" action="{{ url_for('test_app', app_id=app.id) }}">
+      <input type="hidden" name="csrf" value="{{ me.csrf }}">
+      <button type="submit">Verbindung prüfen</button>
+    </form>
+    <p><a class="danger" href="{{ url_for('delete_app', app_id=app.id) }}">Anwendung löschen</a></p>
+    {% endif %}
+  </aside>
+</div>
