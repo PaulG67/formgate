@@ -9,7 +9,7 @@ Pocket ID bleibt der Login für Personen. Der Tresor ist eine eigene Sache: ein 
 
 Image: `ghcr.io/paulg67/formgate:latest`
 
-Version in der Oberfläche: **1.0.16**
+Version in der Oberfläche: **1.0.17**
 
 ## Unraid
 
@@ -40,7 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/PaulG67/formgate/main/unraid
 
 Dann **Docker → formgate → Force Update**.
 
-Wenn die Vorlage neue Felder hat: zusätzlich **Edit → Apply**. Der Pfad **Unraid-Vorlagen** zeigt auf `/boot/config/plugins/dockerMan/templates-user` und ist nur zum Lesen. In der Oberfläche steht die Version oben neben dem Namen. Nach diesem Stand muss dort **1.0.16** stehen.
+Wenn die Vorlage neue Felder hat: zusätzlich **Edit → Apply**. Der Pfad **Unraid-Vorlagen** zeigt auf `/boot/config/plugins/dockerMan/templates-user` und ist nur zum Lesen. In der Oberfläche steht die Version oben neben dem Namen. Nach diesem Stand muss dort **1.0.17** stehen.
 
 ## Pocket ID
 

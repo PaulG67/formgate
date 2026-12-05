@@ -129,6 +129,14 @@ def detect_login_form(public_host: str, upstream: str, login_path: str, *, allow
         if grimmory:
             found = grimmory
             break
+        try:
+            homarr = _homarr_on_base(base, kind, host, allow, report, picked)
+        except _Unreachable:
+            report(f"{base} ist nicht erreichbar.")
+            continue
+        if homarr:
+            found = homarr
+            break
         for path in paths:
             try:
                 found = _fetch_form(base, path, host, kind, allow_loopback=allow, progress=report)
@@ -367,6 +375,110 @@ def _grimmory_on_base(base: str, kind: str, public_host: str, allow_loopback: bo
         "tls_checked": kind == "upstream",
         "where": settings_page["url"],
         "cookies": [],
+    }
+
+
+_HOMARR_METHODS = {
+    "credentials": ("Benutzername und Passwort", "Das lokale Konto von Homarr."),
+    "ldap": ("LDAP", "Benutzername und Passwort aus dem Verzeichnis von Homarr."),
+}
+
+
+def _homarr_on_base(base: str, kind: str, public_host: str, allow_loopback: bool, progress, choice: str):
+    root = urlsplit(base)
+    if not host_is_safe(root.hostname or "", allow_loopback=allow_loopback):
+        return None
+    host_header = public_host if kind == "upstream" else ""
+    page = _read(
+        base.rstrip("/") + "/api/auth/providers",
+        verify=root.scheme == "https",
+        host_header=host_header,
+        allow_loopback=allow_loopback,
+        progress=progress,
+    )
+    if not page:
+        return None
+    try:
+        providers = json.loads(page["body"])
+    except ValueError:
+        return None
+    if not isinstance(providers, dict):
+        return None
+    offered = []
+    external = False
+    for key, item in providers.items():
+        if not isinstance(item, dict):
+            continue
+        kind_name = str(item.get("type") or "")
+        ident = str(item.get("id") or key)
+        if kind_name == "credentials" and ident in _HOMARR_METHODS and ident not in offered:
+            offered.append(ident)
+        elif kind_name in ("oidc", "oauth"):
+            external = True
+    if not offered and not external:
+        return None
+    identity = _homarr_identity(base, root, host_header, allow_loopback, progress)
+    if not identity:
+        return None
+    if not offered:
+        raise DetectError("Homarr lässt nur die Anmeldung über den Identitätsanbieter zu. Die kann FormGate nicht ausfüllen.")
+    ordered = [item for item in ("credentials", "ldap") if item in offered]
+    shared = {
+        "forward_host": "public" if host_header else "upstream",
+        "tls_verify": bool(kind == "upstream" and root.scheme == "https"),
+        "tls_checked": kind == "upstream",
+        "where": page["url"],
+        "cookies": [],
+    }
+    if choice:
+        if choice not in ordered:
+            raise DetectError("Diese Anmeldung wird von der Seite nicht angeboten.")
+        if progress:
+            progress("Homarr erkannt. " + _HOMARR_METHODS[choice][0] + " wird eingetragen.")
+        return _homarr_profile(choice, shared)
+    if len(ordered) == 1:
+        if progress:
+            progress("Homarr erkannt. " + _HOMARR_METHODS[ordered[0]][0] + " wird eingetragen.")
+        return _homarr_profile(ordered[0], shared)
+    labels = ", ".join(_HOMARR_METHODS[item][0] for item in ordered)
+    if progress:
+        progress("Mehrere Anmeldungen gefunden: " + labels + ".")
+    return {
+        "app_kind": "choice",
+        "choices": [{"id": item, "label": _HOMARR_METHODS[item][0], "hint": _HOMARR_METHODS[item][1]} for item in ordered],
+        **shared,
+    }
+
+
+def _homarr_identity(base: str, root, host_header: str, allow_loopback: bool, progress):
+    verify = root.scheme == "https"
+    for path in ("/", "/auth/login", "/api/auth/csrf"):
+        page = _read(
+            base.rstrip("/") + path,
+            verify=verify,
+            host_header=host_header,
+            allow_loopback=allow_loopback,
+            progress=progress,
+        )
+        if not page:
+            continue
+        if "homarr" in page["body"].lower() or any("homarr" in name.lower() for name in page["cookies"]):
+            return page
+    return None
+
+
+def _homarr_profile(provider: str, shared: dict) -> dict:
+    path = "/api/auth/callback/" + provider
+    return {
+        "login_path": path,
+        "username_field": "name",
+        "password_field": "password",
+        "csrf_field": "",
+        "extra_fields": {"formgate_login": "homarr", "formgate_provider": provider},
+        "success_cookie": "",
+        "app_kind": "homarr",
+        "action": path,
+        **shared,
     }
 
 
@@ -841,6 +953,16 @@ def _summary(found: dict) -> str:
             f"JSON an {found['login_path']}. "
             f"Benutzer-Feld {found['username_field']}, Passwort-Feld {found['password_field']}. "
             "Sitzung über " + " und ".join(session) + ". "
+            "Die Zusatzfelder formgate_ beim Speichern behalten. Erfolgs-Cookie bleibt leer."
+        )
+    if found.get("app_kind") == "homarr":
+        provider = (found.get("extra_fields") or {}).get("formgate_provider") or "credentials"
+        label = _HOMARR_METHODS.get(provider, _HOMARR_METHODS["credentials"])[0]
+        return (
+            f"Homarr erkannt: {found['where']}. "
+            f"{label}. Die Anmeldung geht an {found['login_path']}, "
+            "mit dem CSRF-Cookie, das Homarr dafür verlangt. "
+            "Benutzer-Feld name, Passwort-Feld password. "
             "Die Zusatzfelder formgate_ beim Speichern behalten. Erfolgs-Cookie bleibt leer."
         )
     if found.get("app_kind") == "navidrome":

@@ -609,11 +609,86 @@ def _plex_login(app_row: dict, username: str, password: str) -> list:
         raise LoginError("network") from exc
 
 
+def _is_homarr(app_row: dict) -> bool:
+    extra = app_row.get("extra_fields") or {}
+    return isinstance(extra, dict) and extra.get("formgate_login") == "homarr"
+
+
+def _homarr_login(app_row: dict, username: str, password: str) -> list:
+    extra = app_row.get("extra_fields") or {}
+    provider = str(extra.get("formgate_provider") or "credentials")
+    if provider not in ("credentials", "ldap"):
+        raise LoginError("login-failed")
+    upstream = app_row["upstream"].rstrip("/")
+    parts = urlsplit(upstream)
+    hostname = parts.hostname or ""
+    _check_upstream(hostname)
+    timeout = httpx.Timeout(5.0, read=30.0, write=30.0, pool=5.0)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True))) as client:
+            csrf_response = client.get(upstream + "/api/auth/csrf", headers={"Accept": "application/json"})
+            if csrf_response.status_code != 200:
+                raise LoginError("login-failed")
+            try:
+                token = csrf_response.json().get("csrfToken")
+            except ValueError:
+                token = ""
+            if not isinstance(token, str) or not token or len(token) > 500 or any(ch in token for ch in "\r\n&="):
+                raise LoginError("login-failed")
+            response = client.post(
+                upstream + "/api/auth/callback/" + provider,
+                data={
+                    "csrfToken": token,
+                    "name": username,
+                    "password": password,
+                    "callbackUrl": "/",
+                    "json": "true",
+                },
+                headers={"Accept": "application/json"},
+            )
+            cookies = _dump_cookies(client)
+            rejected = _authjs_rejected(response)
+            if rejected or not _has_session_cookie(cookies):
+                raise LoginError("json-denied" if rejected or response.status_code in (401, 403) else "login-failed")
+            return cookies
+    except LoginError:
+        raise
+    except httpx.HTTPError as exc:
+        raise LoginError("network") from exc
+
+
+def _authjs_rejected(response) -> bool:
+    target = ""
+    if response.status_code in (301, 302, 303, 307, 308):
+        target = response.headers.get("location") or ""
+    else:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("url"), str):
+            target = data["url"]
+    query = urlsplit(target).query.lower()
+    return query.startswith("error=") or "&error=" in query
+
+
+def _has_session_cookie(cookies: list) -> bool:
+    for item in cookies:
+        name = str(item.get("name") or "").lower()
+        if "csrf" in name:
+            continue
+        if name.endswith("session-token"):
+            return True
+    return False
+
+
 def form_login(app_row: dict, username: str, password: str) -> list:
     if _is_navidrome(app_row):
         return _navidrome_login(app_row, username, password)
     if _is_plex(app_row):
         return _plex_login(app_row, username, password)
+    if _is_homarr(app_row):
+        return _homarr_login(app_row, username, password)
     if _json_profile(app_row):
         return _json_login(app_row, username, password)
     upstream = app_row["upstream"].rstrip("/")

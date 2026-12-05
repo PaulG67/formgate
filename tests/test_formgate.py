@@ -16,7 +16,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from app.crypto import decrypt, encrypt
 from app.factory import create_app
-from app.formdetect import detect_login_form
+from app.formdetect import DetectError, detect_login_form
 from app.forms import FIELD_NAME
 from app.htmlform import hidden_inputs
 from app.logins import LOGIN_PRESETS, preset_by_id
@@ -1347,6 +1347,181 @@ def test_grimmory_login_is_detected_and_replayed(tmp_path):
         assert server.auth == "Bearer grimmory-access-token-123"
         posted = json.loads(server.posted.decode("utf-8"))
         assert posted == {"username": "ada", "password": PASSWORD}
+    finally:
+        server.shutdown()
+
+
+def test_homarr_login_is_detected_and_replayed(tmp_path):
+    providers = json.dumps(
+        {"credentials": {"id": "credentials", "name": "Credentials", "type": "credentials"}}
+    ).encode()
+    home = b"<html><head><title>Homarr</title></head><body></body></html>"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/api/auth/providers":
+                self._send(200, providers, "application/json")
+                return
+            if path == "/api/auth/csrf":
+                body = b'{"csrfToken":"csrf-body"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "homarr.csrf-token=csrf-body|hash; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.server.seen = self.headers.get("Cookie", "")
+            self._send(200, home, "text/html")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            self.server.posted = raw
+            self.server.login_cookie = self.headers.get("Cookie", "")
+            fields = parse_qs(raw.decode("utf-8"))
+            ok = (
+                urlsplit(self.path).path == "/api/auth/callback/credentials"
+                and fields.get("name") == ["ada"]
+                and fields.get("password") == [PASSWORD]
+                and fields.get("csrfToken") == ["csrf-body"]
+                and "homarr.csrf-token" in self.server.login_cookie
+                and "csrf-body" in self.server.login_cookie
+            )
+            body = b'{"url":"http://board.test/"}' if ok else b'{"url":"http://board.test/api/auth/signin?error=CredentialsSignin"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if ok:
+                self.send_header("Set-Cookie", "homarr.session-token=session-ok; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.seen = ""
+    server.posted = b""
+    server.login_cookie = ""
+    port = server.server_port
+    try:
+        found = detect_login_form(
+            f"127.0.0.1:{port}",
+            f"http://127.0.0.1:{port}",
+            "/login",
+            allow_loopback=True,
+        )
+        assert found["login_path"] == "/api/auth/callback/credentials"
+        assert found["username_field"] == "name"
+        assert found["password_field"] == "password"
+        assert found["extra_fields"]["formgate_login"] == "homarr"
+        assert found["extra_fields"]["formgate_provider"] == "credentials"
+        assert found["success_cookie"] == ""
+        preset = preset_by_id("homarr")
+        assert preset["username_field"] == "name"
+        assert preset["extra_fields"]["formgate_provider"] == "credentials"
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="", display_name="Ada", groups=[], ip="", user_agent="")
+        app_id = data.save_app(
+            {
+                "name": "Homarr",
+                "public_host": "board.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": found["login_path"],
+                "username_field": found["username_field"],
+                "password_field": found["password_field"],
+                "csrf_field": "",
+                "extra_fields": found["extra_fields"],
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "ada", PASSWORD)
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="board.test")
+        opened = client.get("/", base_url="http://board.test")
+        assert opened.status_code == 200
+        assert b"name=ada" in server.posted
+        assert "session-ok" in server.seen
+    finally:
+        server.shutdown()
+
+
+def test_homarr_detection_follows_the_offered_login(tmp_path):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/api/auth/providers":
+                self._send(200, self.server.providers, "application/json")
+                return
+            self._send(200, self.server.home, "text/html")
+
+        def _send(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    both = json.dumps(
+        {
+            "credentials": {"id": "credentials", "name": "Credentials", "type": "credentials"},
+            "ldap": {"id": "ldap", "name": "Ldap", "type": "credentials"},
+        }
+    ).encode()
+    oidc = json.dumps(
+        {"oidc": {"id": "oidc", "name": "OIDC", "type": "oidc"}}
+    ).encode()
+    foreign = json.dumps(
+        {"credentials": {"id": "credentials", "name": "Credentials", "type": "credentials"}}
+    ).encode()
+    server = _serve(Handler)
+    port = server.server_port
+    try:
+        server.providers = both
+        server.home = b"<html><title>Homarr</title></html>"
+        choice = detect_login_form(f"127.0.0.1:{port}", f"http://127.0.0.1:{port}", "/login", allow_loopback=True)
+        assert choice["app_kind"] == "choice"
+        assert [item["id"] for item in choice["choices"]] == ["credentials", "ldap"]
+        picked = detect_login_form(
+            f"127.0.0.1:{port}",
+            f"http://127.0.0.1:{port}",
+            "/login",
+            allow_loopback=True,
+            choice="ldap",
+        )
+        assert picked["login_path"] == "/api/auth/callback/ldap"
+        assert picked["extra_fields"]["formgate_provider"] == "ldap"
+        server.providers = oidc
+        with pytest.raises(DetectError, match="Identitätsanbieter"):
+            detect_login_form(f"127.0.0.1:{port}", f"http://127.0.0.1:{port}", "/login", allow_loopback=True)
+        server.providers = foreign
+        server.home = b"<html><title>Peanut</title></html>"
+        with pytest.raises(DetectError, match="kein Login"):
+            detect_login_form(f"127.0.0.1:{port}", f"http://127.0.0.1:{port}", "/login", allow_loopback=True)
     finally:
         server.shutdown()
 
