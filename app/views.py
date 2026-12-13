@@ -50,6 +50,7 @@ def register(app):
     app.add_url_rule("/apps/<int:app_id>/test", "test_app", test_app, methods=["POST"])
     app.add_url_rule("/apps/<int:app_id>/delete", "delete_app", delete_app, methods=["GET", "POST"])
     app.add_url_rule("/apps/<int:app_id>/credentials", "credentials", credentials, methods=["GET", "POST"])
+    app.add_url_rule("/apps/<int:app_id>/devices", "devices", devices, methods=["GET", "POST"])
     app.add_url_rule("/help", "help", help_page)
     app.add_url_rule("/settings", "settings", settings, methods=["GET", "POST"])
     app.add_url_rule("/settings/unraid", "scan_unraid", scan_unraid, methods=["POST"])
@@ -61,6 +62,7 @@ def register(app):
     app.add_url_rule("/sessions", "sessions", sessions)
     app.add_url_rule("/sessions/<session_id>/revoke", "revoke_session", revoke_session, methods=["POST"])
     app.add_url_rule("/_formgate/session.js", "app_session_script", app_session_script)
+    app.add_url_rule("/_formgate/app-login", "app_login", app_login, methods=["GET", "POST"])
     app.add_url_rule("/_formgate/login", "login", login)
     app.add_url_rule("/_formgate/callback", "callback", callback)
     app.add_url_rule("/_formgate/logout", "logout", logout, methods=["POST"])
@@ -334,6 +336,67 @@ def delete_app(app_id: int):
     return redirect(url_for("home", m="deleted"))
 
 
+def _device_login_name(user: dict) -> str:
+    name = (user.get("username") or "").strip()
+    if name:
+        return name[:120]
+    email = (user.get("email") or "").strip()
+    if email:
+        return email[:200]
+    return user["subject"][:80]
+
+
+def devices(app_id: int):
+    denied = _need_user()
+    if denied:
+        return denied
+    item = _own_app(app_id)
+    if not item["enabled"] or not (is_admin(g.user, store()) or user_allowed(item, g.user)):
+        abort(404)
+    data = store()
+    secret = ""
+    error = ""
+    if request.method == "POST":
+        if not _csrf():
+            abort(400, "Das Formular ist abgelaufen. Lade die Seite neu.")
+        if not _paced("device-manage", 20, 600):
+            return _too_many()
+        if request.form.get("revoke"):
+            raw_id = request.form.get("revoke") or ""
+            if not raw_id.isdigit():
+                abort(400)
+            removed = data.delete_app_password(app_id, int(raw_id), g.user["subject"])
+            if removed:
+                data.audit("device.revoked", subject=g.user["subject"], ip=client_ip(), app_id=app_id)
+            return redirect(url_for("devices", app_id=app_id, m="device-revoked"))
+        label = (request.form.get("label") or "").strip()
+        if not label or len(label) > 40 or any(ch in label for ch in "\r\n\x00"):
+            error = "Die Bezeichnung fehlt oder ist zu lang."
+        else:
+            try:
+                secret = data.create_app_password(
+                    app_id=app_id,
+                    subject=g.user["subject"],
+                    username=_device_login_name(g.user),
+                    email=g.user.get("email") or "",
+                    display_name=g.user.get("display_name") or "",
+                    groups=g.user.get("groups") or [],
+                    label=label,
+                )
+            except ValueError as exc:
+                error = str(exc)
+            else:
+                data.audit("device.created", subject=g.user["subject"], ip=client_ip(), app_id=app_id, detail=label)
+    return render_template(
+        "devices.html",
+        app=item,
+        passwords=data.list_app_passwords(app_id, g.user["subject"]),
+        login_name=_device_login_name(g.user),
+        secret=secret,
+        error=error,
+    )
+
+
 def credentials(app_id: int):
     denied = _need_user()
     if denied:
@@ -503,6 +566,39 @@ def app_session_script():
     response = Response(body, mimetype="text/javascript; charset=utf-8")
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def app_login():
+    data = store()
+    app_row = data.app_by_host(request.host)
+    if not app_row or not app_row.get("enabled"):
+        return render_template("simple.html", title="Nicht gefunden", text="Diese Adresse ist FormGate nicht bekannt."), 404
+    nxt = safe_next(request.values.get("next"))
+    if g.user and request.method == "GET":
+        return redirect(nxt)
+    if request.method == "GET":
+        return render_template("app_login.html", app=app_row, next_path=nxt, error="")
+    if not _paced("device", 20, 600):
+        return _too_many()
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    found = data.authenticate_app_password(app_row["id"], username, password)
+    if not found or not user_allowed(app_row, found):
+        data.audit("device.denied", ip=client_ip(), app_id=app_row["id"])
+        return render_template("app_login.html", app=app_row, next_path=nxt, error="Benutzername oder App-Passwort ist falsch."), 401
+    session = data.create_session(
+        subject=found["subject"],
+        username=found["username"],
+        email=found["email"],
+        display_name=found["display_name"],
+        groups=found["groups"],
+        ip=client_ip(),
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    data.audit("device.login", subject=found["subject"], ip=client_ip(), app_id=app_row["id"])
+    response = redirect(nxt)
+    _plant(response, SESSION_COOKIE, session["id"], 60 * 60 * 24 * 7)
     return response
 
 

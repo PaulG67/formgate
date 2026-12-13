@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}App-Passwort · FormGate{% endblock %}
+{% block body %}
+<article class="card narrow">
+  <p class="back"><a href="{{ url_for('home') }}">Alle Anwendungen</a></p>
+  <h1>App-Passwort für {{ app.name }}</h1>
+  <p class="lead">Für iPhone-Kalender, CardDAV und Apps, die keinen Passkey können. Im Browser bleibt die Anmeldung über Pocket ID.</p>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  {% if secret %}
+  <p class="notice" role="status">Dieses Passwort wird nur jetzt angezeigt.</p>
+  <p>Benutzername<br><code>{{ login_name }}</code></p>
+  <p>App-Passwort<br><code>{{ secret }}</code></p>
+  <p>Diesen Benutzernamen und dieses App-Passwort im iPhone oder in der App eintragen. Die Adresse ist <code>{{ app.public_host }}</code>. Das Passwort der Anwendung selbst bleibt in FormGate.</p>
+  {% else %}
+  <p>Der Benutzername in der App ist <code>{{ login_name }}</code>.</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('devices', app_id=app.id) }}" autocomplete="off">
+    <input type="hidden" name="csrf" value="{{ me.csrf }}">
+    <label>Bezeichnung
+      <input name="label" required maxlength="40" autocomplete="off" spellcheck="false" placeholder="iPhone Kalender">
+    </label>
+    <button type="submit">App-Passwort erzeugen</button>
+  </form>
+  {% if passwords %}
+  <h2>Vorhandene Passwörter</h2>
+  <ul>
+    {% for item in passwords %}
+    <li>
+      {{ item.label }}
+      <form method="post" action="{{ url_for('devices', app_id=app.id) }}">
+        <input type="hidden" name="csrf" value="{{ me.csrf }}">
+        <input type="hidden" name="revoke" value="{{ item.id }}">
+        <button class="ghost" type="submit">Entziehen</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</article>
+{% endblock %}

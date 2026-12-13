@@ -99,6 +99,18 @@
   </article>
 
   <article class="card">
+    <h2>Kalender und Apps ohne Passkey</h2>
+    <p>iPhone-Kalender, CardDAV und Apps wie Pocket können den Passkey von Pocket ID nicht benutzen. Dafür gibt es ein App-Passwort. In Zoraxy bleibt der Authentication Provider auf None, sonst fragt schon Zoraxy nach Pocket ID.</p>
+    <ol>
+      <li>Die Anwendung im Browser öffnen und sich mit Pocket ID anmelden.</li>
+      <li>Unter Anwendungen <strong>App-Passwort</strong> wählen, eine Bezeichnung eintragen und erzeugen. Benutzername und Passwort werden einmal angezeigt.</li>
+      <li>Im iPhone oder in der App genau diesen Benutzernamen und dieses App-Passwort eintragen. Die Adresse ist die öffentliche Adresse der Anwendung.</li>
+    </ol>
+    <p>Radicale hat ein eigenes Passwort. Dafür bei der Anwendung <strong>Radicale</strong> aus der bekannten Anmeldung wählen und Benutzername und Passwort von Radicale speichern. Das iPhone bekommt nur das App-Passwort. FormGate schickt das Radicale-Passwort weiter.</p>
+    <p>Eine App, die die Seite öffnet und keinen Passkey kann, bekommt statt der Weiterleitung ein Formular für das App-Passwort. Der Browser mit Passkey geht weiter direkt zu Pocket ID.</p>
+  </article>
+
+  <article class="card">
     <h2>Wenn es hakt</h2>
     <ul>
       <li>Pocket ID spricht von der Callback-URL: <code>https</code> und <code>http</code> weichen ab, der Hostname ist anders, der Pfad ist <code>/callback</code> statt <code>/_formgate/callback</code>, oder am Ende steht ein Schrägstrich.</li>
@@ -106,6 +118,7 @@
       <li>„Diese Seite gibt es nicht“: die Adresse zeigt auf FormGate, der Pfad gehört aber weder zu FormGate noch zur Anwendung. Die Anwendung unter ihrem eigenen Namen öffnen, nicht unter <code>/setup</code>.</li>
       <li>Verbindung prüfen schlägt fehl: FormGate erreicht die interne Adresse nicht. Ein Containername gilt nur im selben Docker-Netz. Sonst die LAN-Adresse verwenden. <code>127.0.0.1</code> ist aus Sicht von FormGate nicht die Anwendung.</li>
       <li>Die Anmeldung an der Anwendung klappt nicht: Login-Pfad oder Feldnamen stimmen nicht. Zweiten Faktor, Captcha, Passkey und ein reines JavaScript-Login kann FormGate nicht ausfüllen. WebSockets in dieser Version auch nicht.</li>
+      <li>Das iPhone sagt, das Kalender-Passwort sei falsch: In Zoraxy darf kein Authentication Provider auf der Regel liegen. In der App ein App-Passwort eintragen, nicht das Passwort von Radicale und nicht den Passkey. Bei Radicale die Vorlage Radicale wählen und dort das Passwort von Radicale speichern.</li>
     </ul>
   </article>
 </div>

@@ -761,7 +761,33 @@ def form_login(app_row: dict, username: str, password: str) -> list:
         raise LoginError("network") from exc
 
 
+def _is_basic(app_row: dict) -> bool:
+    extra = app_row.get("extra_fields") or {}
+    return isinstance(extra, dict) and extra.get("formgate_login") == "basic"
+
+
+def _with_basic_auth(headers: dict, app_row: dict, user: dict) -> dict:
+    cred = current_app.extensions["store"].credential(app_row["id"], credential_subject(app_row, user))
+    if not cred or not cred.get("username") or not cred.get("password"):
+        return headers
+    username = str(cred["username"])
+    password = str(cred["password"])
+    if any(ch in username + password for ch in "\r\n"):
+        return headers
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    for key in list(headers):
+        if key.lower() == "authorization":
+            del headers[key]
+    headers["Authorization"] = "Basic " + token
+    return headers
+
+
 def ensure_login(app_row: dict, user: dict, *, force: bool = False):
+    if _is_basic(app_row):
+        cred = current_app.extensions["store"].credential(app_row["id"], credential_subject(app_row, user))
+        if not cred or not cred.get("username") or not cred.get("password"):
+            raise LoginError("no-creds" if app_row.get("credential_mode") == "user" else "no-shared-creds")
+        return
     store = current_app.extensions["store"]
     subject = user["subject"]
     cookies, updated = store.get_jar(app_row["id"], subject)
@@ -947,6 +973,12 @@ def _send(app_row: dict, user: dict):
     timeout = httpx.Timeout(5.0, read=600.0, write=120.0, pool=5.0)
     client = httpx.Client(timeout=timeout, follow_redirects=False, verify=bool(app_row.get("tls_verify", True)))
     headers = _request_headers(app_row)
+    if _is_basic(app_row) or getattr(g, "device_auth", False):
+        for key in list(headers):
+            if key.lower() == "authorization":
+                del headers[key]
+    if _is_basic(app_row):
+        headers = _with_basic_auth(headers, app_row, user)
     if _is_navidrome(app_row):
         headers = _with_navidrome_auth(headers, cookies)
     elif _json_profile(app_row):
@@ -1072,6 +1104,82 @@ def _page(title: str, text: str, status: int):
     return Response(body, status=status, content_type="text/html; charset=utf-8")
 
 
+_WEBDAV_METHODS = {"PROPFIND", "REPORT", "MKCOL", "MOVE", "COPY", "LOCK", "UNLOCK", "PROPPATCH"}
+_PASSWORD_AGENTS = ("dataaccessd", "cfnetwork", "calendaragent", "dav/", "davx", "radicale", "carddav", "caldav")
+
+
+def _basic_pair() -> tuple[str, str] | None:
+    header = request.headers.get("Authorization", "")
+    if not header.lower().startswith("basic "):
+        return None
+    try:
+        raw = base64.b64decode(header.split(" ", 1)[1].strip(), validate=True)
+        text = raw.decode("utf-8")
+    except (ValueError, UnicodeError):
+        return ("", "")
+    if ":" not in text:
+        return ("", "")
+    username, password = text.split(":", 1)
+    if len(username) > 200 or len(password) > 200:
+        return ("", "")
+    return username, password
+
+
+def _password_client() -> bool:
+    if request.method.upper() in _WEBDAV_METHODS:
+        return True
+    path = (request.path or "/").lower()
+    if path.startswith("/.well-known/caldav") or path.startswith("/.well-known/carddav"):
+        return True
+    agent = (request.headers.get("User-Agent") or "").lower()
+    if any(word in agent for word in _PASSWORD_AGENTS):
+        return True
+    dest = (request.headers.get("Sec-Fetch-Dest") or "").lower()
+    return not dest
+
+
+def _html_password_page() -> bool:
+    if request.method not in ("GET", "HEAD"):
+        return False
+    if request.method.upper() in _WEBDAV_METHODS:
+        return False
+    agent = (request.headers.get("User-Agent") or "").lower()
+    if any(word in agent for word in _PASSWORD_AGENTS):
+        return False
+    accept = (request.headers.get("Accept") or "").lower()
+    return "text/html" in accept or accept in ("", "*/*")
+
+
+def _basic_challenge():
+    response = Response(status=401)
+    response.headers["WWW-Authenticate"] = 'Basic realm="FormGate", charset="UTF-8"'
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _device_pace() -> bool:
+    limiter = current_app.extensions["limiter"]
+    ip = client_ip() or "unknown"
+    return limiter.allow(f"device:{ip}", 30, 600)
+
+
+def _user_from_basic(app_row: dict) -> dict | None:
+    parsed = _basic_pair()
+    if parsed is None:
+        return None
+    username, password = parsed
+    if not username or not password:
+        return None
+    return current_app.extensions["store"].authenticate_app_password(app_row["id"], username, password)
+
+
+def _next_path() -> str:
+    nxt = request.path or "/"
+    if request.query_string:
+        nxt += "?" + request.query_string.decode("utf-8", errors="ignore")
+    return safe_next(nxt)
+
+
 def handle_proxy(app_row: dict):
     if request.path in ("/ngsw-worker.js", "/ngsw.json"):
         g.proxied = True
@@ -1079,15 +1187,28 @@ def handle_proxy(app_row: dict):
     user = g.user
     store = current_app.extensions["store"]
     if not user:
-        dest = (request.headers.get("Sec-Fetch-Dest") or "").lower()
-        if dest and dest != "document":
-            return Response(status=401)
-        nxt = request.path or "/"
-        if request.query_string:
-            nxt += "?" + request.query_string.decode("utf-8", errors="ignore")
-        from urllib.parse import quote
+        offered = _basic_pair()
+        if offered is not None:
+            user = _user_from_basic(app_row)
+            if not user:
+                if not _device_pace():
+                    return _page("Zu viele Versuche", "Bitte warte einen Moment und versuche es erneut.", 429)
+                store.audit("device.denied", ip=client_ip(), app_id=app_row["id"])
+                return _basic_challenge()
+            g.user = user
+            g.device_auth = True
+        else:
+            dest = (request.headers.get("Sec-Fetch-Dest") or "").lower()
+            if dest and dest != "document":
+                return Response(status=401)
+            from urllib.parse import quote
 
-        return redirect("/_formgate/login?next=" + quote(safe_next(nxt), safe="/:?&="))
+            nxt = quote(_next_path(), safe="/:?&=")
+            if _password_client():
+                if _html_password_page():
+                    return redirect("/_formgate/app-login?next=" + nxt)
+                return _basic_challenge()
+            return redirect("/_formgate/login?next=" + nxt)
     if not user_allowed(app_row, user):
         store.audit("access.denied", subject=user["subject"], ip=client_ip(), app_id=app_row["id"])
         return _page("Kein Zugriff", "Deine Gruppen in Pocket ID dürfen diese Anwendung nicht öffnen.", 403)

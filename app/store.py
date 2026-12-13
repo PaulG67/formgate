@@ -357,6 +357,101 @@ class Store:
             )
             self.cx.commit()
 
+    def create_app_password(
+        self,
+        *,
+        app_id: int,
+        subject: str,
+        username: str,
+        email: str,
+        display_name: str,
+        groups: list[str],
+        label: str,
+    ) -> str:
+        secret = secrets.token_urlsafe(18)
+        created = stamp()
+        with self.lock:
+            count = self.cx.execute(
+                "SELECT COUNT(*) AS n FROM app_passwords WHERE app_id = ? AND subject = ?",
+                (app_id, subject),
+            ).fetchone()["n"]
+            if count >= 10:
+                raise ValueError("Höchstens 10 App-Passwörter pro Anwendung.")
+            self.cx.execute(
+                """INSERT INTO app_passwords(
+                    app_id, subject, username, email, display_name, groups_json, label, secret_hash, created_at, last_used
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '')""",
+                (
+                    app_id,
+                    subject[:120],
+                    username[:120],
+                    email[:200],
+                    display_name[:120],
+                    json.dumps(groups),
+                    label[:40],
+                    token_hash(secret),
+                    created,
+                ),
+            )
+            self.cx.commit()
+        return secret
+
+    def list_app_passwords(self, app_id: int, subject: str) -> list[dict]:
+        with self.lock:
+            rows = self.cx.execute(
+                """SELECT id, label, username, created_at, last_used
+                   FROM app_passwords WHERE app_id = ? AND subject = ? ORDER BY id DESC""",
+                (app_id, subject),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_app_password(self, app_id: int, password_id: int, subject: str) -> bool:
+        with self.lock:
+            cur = self.cx.execute(
+                "DELETE FROM app_passwords WHERE id = ? AND app_id = ? AND subject = ?",
+                (password_id, app_id, subject),
+            )
+            self.cx.commit()
+            return cur.rowcount > 0
+
+    def authenticate_app_password(self, app_id: int, username: str, password: str) -> dict | None:
+        wanted = (username or "").strip().casefold()
+        if not wanted or not password or len(password) > 200:
+            return None
+        with self.lock:
+            rows = self.cx.execute(
+                "SELECT * FROM app_passwords WHERE app_id = ?",
+                (app_id,),
+            ).fetchall()
+            found = None
+            for row in rows:
+                names = {(row["username"] or "").casefold(), (row["email"] or "").casefold()}
+                names.discard("")
+                name_ok = wanted in names
+                secret_ok = token_matches(password, row["secret_hash"])
+                if name_ok and secret_ok and found is None:
+                    found = row
+            if found is None:
+                return None
+            self.cx.execute(
+                "UPDATE app_passwords SET last_used = ? WHERE id = ?",
+                (stamp(), found["id"]),
+            )
+            self.cx.commit()
+        try:
+            groups = json.loads(found["groups_json"] or "[]")
+        except json.JSONDecodeError:
+            groups = []
+        return {
+            "id": "",
+            "subject": found["subject"],
+            "username": found["username"],
+            "email": found["email"],
+            "display_name": found["display_name"],
+            "groups": groups,
+            "csrf": "",
+        }
+
     def list_audit(self, limit: int = 200) -> list[dict]:
         with self.lock:
             rows = self.cx.execute(
@@ -462,6 +557,20 @@ CREATE TABLE IF NOT EXISTS sessions (
     ip TEXT NOT NULL DEFAULT '',
     user_agent TEXT NOT NULL DEFAULT '',
     id_token_blob BLOB
+);
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id INTEGER PRIMARY KEY,
+    app_id INTEGER NOT NULL,
+    subject TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    groups_json TEXT NOT NULL DEFAULT '[]',
+    label TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (app_id) REFERENCES apps(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS oidc_txns (
     id TEXT PRIMARY KEY,

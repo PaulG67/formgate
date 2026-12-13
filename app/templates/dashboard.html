@@ -40,6 +40,7 @@
     <p class="actions">
       {% if app.can_open %}
       <a href="{{ scheme }}://{{ app.public_host }}/">Öffnen</a>
+      <a href="{{ url_for('devices', app_id=app.id) }}">App-Passwort</a>
       {% endif %}
       {% if is_admin %}
       <a href="{{ url_for('edit_app', app_id=app.id) }}">Bearbeiten</a>

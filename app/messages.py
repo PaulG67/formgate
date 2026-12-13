@@ -4,6 +4,7 @@ NOTICES = {
     "login-ok": "Anmeldung an der Anwendung hat geklappt.",
     "upstream-ok": "Die Anwendung ist erreichbar.",
     "revoked": "Sitzung beendet.",
+    "device-revoked": "App-Passwort entzogen.",
     "creds": "Zugangsdaten gespeichert.",
     "csrf": "Das CSRF-Feld wurde auf der Login-Seite nicht gefunden.",
     "password-page": "Die Anwendung zeigt weiter ein Passwortfeld. Zugangsdaten, Feldnamen oder der Login-Pfad passen nicht.",
@@ -34,4 +35,8 @@ AUDIT_LABELS = {
     "form.login_ok": "Formular-Anmeldung",
     "form.login_failed": "Formular-Anmeldung fehlgeschlagen",
     "access.denied": "Zugriff verweigert",
+    "device.created": "App-Passwort erzeugt",
+    "device.revoked": "App-Passwort entzogen",
+    "device.login": "Anmeldung mit App-Passwort",
+    "device.denied": "App-Passwort abgelehnt",
 }

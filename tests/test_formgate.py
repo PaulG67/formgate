@@ -229,7 +229,11 @@ def test_compressed_assets_stay_readable(tmp_path):
         anonymous = app.test_client()
         manifest = anonymous.get("/app/manifest.webmanifest", base_url="http://music.test", headers={"Sec-Fetch-Dest": "manifest"})
         assert manifest.status_code == 401
-        document = anonymous.get("/app/", base_url="http://music.test")
+        document = anonymous.get(
+            "/app/",
+            base_url="http://music.test",
+            headers={"Sec-Fetch-Dest": "document", "Accept": "text/html"},
+        )
         assert document.status_code == 302
         assert "/_formgate/login" in document.headers["Location"]
     finally:
@@ -1756,6 +1760,120 @@ def test_authjs_fields_are_read_from_the_application(tmp_path):
         assert opened.status_code == 200
         assert b"email=ada" in server.posted
         assert "shelf-session" in server.seen
+    finally:
+        server.shutdown()
+
+
+def test_app_password_opens_radicale_without_a_passkey(tmp_path):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self._echo()
+
+        def do_PROPFIND(self):
+            self._echo()
+
+        def _echo(self):
+            self.server.auth = self.headers.get("Authorization", "")
+            body = b"OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = _serve(Handler)
+    server.auth = ""
+    port = server.server_port
+    try:
+        app = create_app(tmp_path, allow_loopback=True, testing=True, trust_proxy=False)
+        data = app.extensions["store"]
+        data.set_setting("oidc_issuer", "https://id.example")
+        data.set_setting("oidc_client_id", "client")
+        data.set_client_secret(SECRET)
+        data.set_setting("admin_host", "admin.test")
+        data.set_admin_subjects(["user-1"])
+        session = data.create_session(subject="user-1", username="ada", email="ada@example", display_name="Ada", groups=[], ip="", user_agent="")
+        app_id = data.save_app(
+            {
+                "name": "Kalender",
+                "public_host": "cal.test",
+                "upstream": f"http://127.0.0.1:{port}",
+                "mode": "form",
+                "enabled": True,
+                "allowed_groups": [],
+                "login_path": "/",
+                "username_field": "username",
+                "password_field": "password",
+                "csrf_field": "",
+                "extra_fields": {"formgate_login": "basic"},
+                "success_cookie": "",
+                "forward_host": "upstream",
+                "tls_verify": False,
+                "credential_mode": "shared",
+            }
+        )
+        data.set_credential(app_id, "", "cal", "radicale-secret")
+        client = app.test_client()
+        client.set_cookie(SESSION_COOKIE, session["id"], domain="admin.test")
+        created = client.post(
+            f"/apps/{app_id}/devices",
+            data={"csrf": session["csrf"], "label": "iPhone"},
+            base_url="http://admin.test",
+        )
+        assert created.status_code == 200
+        text = created.get_data(as_text=True)
+        assert "nur jetzt angezeigt" in text
+        secret = re.search(r"App-Passwort<br><code>([^<]+)</code>", text).group(1)
+        assert secret not in "radicale-secret"
+        assert "ada" in text
+        phone = app.test_client()
+        bad = phone.get(
+            "/",
+            base_url="http://cal.test",
+            headers={"Authorization": "Basic " + base64.b64encode(b"ada:wrong-pass").decode()},
+        )
+        assert bad.status_code == 401
+        assert "Basic" in bad.headers.get("WWW-Authenticate", "")
+        assert server.auth == ""
+        prop = phone.get(
+            "/",
+            base_url="http://cal.test",
+            headers={"Authorization": "Basic " + base64.b64encode(f"ada:{secret}".encode()).decode()},
+        )
+        assert prop.status_code == 200
+        assert server.auth == "Basic " + base64.b64encode(b"cal:radicale-secret").decode()
+        assert secret not in server.auth
+        browser = app.test_client()
+        document = browser.get(
+            "/",
+            base_url="http://cal.test",
+            headers={"Sec-Fetch-Dest": "document", "Accept": "text/html"},
+        )
+        assert document.status_code == 302
+        assert "/_formgate/login" in document.headers["Location"]
+        webview = browser.get("/", base_url="http://cal.test", headers={"Accept": "text/html"})
+        assert webview.status_code == 302
+        assert "/_formgate/app-login" in webview.headers["Location"]
+        form = browser.get("/_formgate/app-login?next=/", base_url="http://cal.test")
+        assert form.status_code == 200
+        assert "App-Passwort" in form.get_data(as_text=True)
+        opened = browser.post(
+            "/_formgate/app-login",
+            data={"username": "ada", "password": secret, "next": "/"},
+            base_url="http://cal.test",
+        )
+        assert opened.status_code == 302
+        server.auth = ""
+        page = browser.get("/", base_url="http://cal.test", headers={"Accept": "text/html"})
+        assert page.status_code == 200
+        assert server.auth == "Basic " + base64.b64encode(b"cal:radicale-secret").decode()
+        bare = app.test_client()
+        challenge = bare.open("/", method="PROPFIND", base_url="http://cal.test")
+        assert challenge.status_code == 401
+        assert "Basic" in challenge.headers.get("WWW-Authenticate", "")
     finally:
         server.shutdown()
 
